@@ -1,6 +1,11 @@
 deconwolf[^1] is a software for 3-D deconvolution of fluorescent
 wide-field images.
 
+**Experimental CUDA fork (branch `cuda-wsl`).** See the
+[CUDA build and validation guide](CUDA-WSL.md) for WSL2 and native Windows.
+Use `--method shbcuda` to select this backend. The upstream releases
+linked below do not include this branch's changes.
+
 To get started, please see the [documentation](https://elgw.github.io/deconwolf/).
 
 For Windows 11, Binaries/installers can be found at the [releases

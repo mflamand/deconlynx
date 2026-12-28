@@ -1,6 +1,6 @@
 # Deconwolf CUDA on WSL2
 
-Experimental local branch cuda-wsl based on https://github.com/elgw/deconwolf/commit/76c7bbe.
+Experimental branch `cuda-wsl` based on [upstream Deconwolf](https://github.com/elgw/deconwolf/commit/76c7bbe1d0713a9ed330740dd2052afd3b84741d).
 Tested on Ubuntu 24.04, CUDA 13.1, GeForce RTX 3080 (10 GiB). No system install needed.
 
 ## Build from this repository in Ubuntu
@@ -20,6 +20,26 @@ bash util/check_cuda.sh ~/dw-build-cuda/dw
 ENABLE_GPU controls OpenCL. Prefer explicit --method shbcuda over --gpu, which
 prefers OpenCL if both are built. Use --method shb for CPU. To select an NVIDIA
 device, set CUDA_VISIBLE_DEVICES before starting dw.
+
+## Native Windows build
+
+Use a Visual Studio x64 C++ installation, the NVIDIA CUDA Toolkit, LLVM
+with clang-cl and OpenMP, and vcpkg. The script uses an external tools
+directory so dependencies and generated binaries stay out of source control.
+Set DW_TOOLS to the directory containing llvm/bin/clang-cl.exe and
+llvm/lib/libomp.lib. Set CUDA_PATH to the toolkit root. From PowerShell
+in the repository root with vcpkg on PATH:
+
+```powershell
+vcpkg install --triplet x64-windows --x-manifest-root=windows --x-install-root="$env:DW_TOOLS\vcpkg_installed"
+$env:DW_ARCH = "sm_86"  # Change for your GPU.
+.\windows\build.cmd
+$env:Path = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:Path"
+.\build\native\bin\dw-cuda.exe --version
+```
+
+The script defaults to the sibling native-win tools directory if DW_TOOLS
+is unset. The WSL test script below requires a Linux build, not the Windows executable.
 
 ## Numerical check
 
