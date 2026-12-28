@@ -1,11 +1,58 @@
-deconwolf[^1] is a software for 3-D deconvolution of fluorescent
-wide-field images.
+# Deconwolf
 
-**Experimental CUDA fork (branch `cuda-wsl`).** See the
-[CUDA build and validation guide](CUDA-WSL.md) for WSL2 and native Windows.
-Use `--gpu` to try CUDA, then OpenCL, then CPU at runtime, or
-`--method shbcuda` to require CUDA. The upstream releases
-linked below do not include this branch's changes.
+Deconwolf[^1] performs 3-D deconvolution of wide-field fluorescence images.
+This experimental `cuda-wsl` branch adds NVIDIA CUDA support and automatic
+backend selection. See the [build and validation guide](CUDA-WSL.md) for
+WSL2 and native Windows. The upstream installers do not include these changes.
+
+## Automatic GPU selection
+
+Use `--gpu` to let Deconwolf choose a backend for SHB deconvolution.
+Without `--gpu` or an explicit method, Deconwolf runs on the CPU.
+
+```bash
+dw --gpu --iter 20 --float --out result.tif image.tif psf.tif
+```
+
+On Windows, replace `dw` with `.\build\native\bin\dw-cuda.exe` when
+running from the repository root. Replace `image.tif` and `psf.tif` with
+your image stack and point spread function.
+
+Deconwolf tries the backends included in your build in this order:
+
+| Priority | Backend | When selected |
+| --- | --- | --- |
+| 1 | CUDA (`shbcuda`) | An NVIDIA GPU can run the compiled kernels and create a cuFFT plan. |
+| 2 | OpenCL (`shbcl2`) | CUDA is unavailable and an OpenCL GPU has a working driver, compiler and command queue. |
+| 3 | CPU (`shb`) | Neither GPU backend is usable. |
+
+**No NVIDIA GPU?** Use the same command. A compatible AMD or Intel GPU
+can use OpenCL. To build without the CUDA toolkit, configure CMake with
+`-DENABLE_GPU=ON -DENABLE_CUDA=OFF` and install the OpenCL development
+headers and loader. If CMake cannot find OpenCL, that build will use the CPU.
+
+Check the terminal for `Auto backend:` or the output log for `method:`.
+Fallback happens **before processing starts**. A GPU error during a run,
+such as running out of memory, does not restart the job on the CPU.
+
+## Choose a specific backend
+
+Replace `--gpu` in the example with one of these options:
+
+| Option | Behavior |
+| --- | --- |
+| `--gpu --cldevice 0` | Skip CUDA and try OpenCL device 0, then fall back to CPU. Device numbering starts at 0 across platforms. |
+| `--method shbcuda` | Require CUDA. |
+| `--method shbcl2` | Require OpenCL for GPU-accelerated SHB. |
+| `--method shbcl` | Require OpenCL for FFT acceleration. |
+| `--method shb` | Run SHB on the CPU. |
+
+An explicit `--method` overrides `--gpu` regardless of argument order.
+If the requested GPU method is unavailable, Deconwolf reports an error
+instead of switching backends. See [runtime selection](CUDA-WSL.md#runtime-selection)
+for diagnostic switches and the `--cuda-latest` iteration convention.
+
+## Upstream resources
 
 To get started, please see the [documentation](https://elgw.github.io/deconwolf/).
 
