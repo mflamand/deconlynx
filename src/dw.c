@@ -468,6 +468,9 @@ int64_t int64_t_max(int64_t a, int64_t b)
 void dw_opts_free(dw_opts ** sp)
 {
     dw_opts * s = sp[0];
+#ifdef DW_CUDA
+    gpu_release_plans(&s->cuda_plans);
+#endif
     free(s->imFile);
     free(s->psfFile);
     free(s->outFile);
@@ -3070,6 +3073,7 @@ int dw_run(dw_opts * s)
 
 #ifdef DW_CUDA
     s->tiling_maxSize=original_limit;
+    gpu_release_plans(&s->cuda_plans);
 #endif
     if(s->verbosity > 1)
     {

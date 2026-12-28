@@ -95,8 +95,30 @@ template<class T> static void alloc(T *&dst,size_t n,const void *src=nullptr)
     if(src) CUDA(cudaMemcpy(dst,src,n*sizeof(T),cudaMemcpyHostToDevice));
 }
 
+struct dw_gpu_plans {
+    int device,a,b,c;
+    cufftHandle forward,inverse;
+};
+
+void gpu_release_plans(dw_gpu_plans **slot)
+{
+    auto p=*slot;
+    if(!p) return;
+    int device;
+    CUDA(cudaGetDevice(&device));
+    if(device!=p->device) CUDA(cudaSetDevice(p->device));
+    FFT(cufftDestroy(p->forward));
+    FFT(cufftDestroy(p->inverse));
+    if(device!=p->device) CUDA(cudaSetDevice(device));
+    delete p;
+    *slot=nullptr;
+}
+
+static void prepare_weights(dw_gpu &g);
+
 dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
-                  const float *image,const float *x,const float *weight,const void *psf)
+                  const float *image,const float *x,int weighted,const void *psf,
+                  dw_gpu_plans **slot,FILE *log)
 {
     if(a<1 || b<1 || c<1 || a>INT_MAX/b/c || (a/2+1)>INT_MAX/b/c){
         fprintf(stderr,"CUDA: unsupported padded volume; use smaller tiles\n");
@@ -111,16 +133,29 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     g->m=m; g->n=n; g->p=p; g->a=a; g->b=b; g->c=c;
     g->total=a*b*c; g->freq=(a/2+1)*b*c;
     // Deconwolf stores X contiguously. cuFFT reduces the last dimension.
-    FFT(cufftPlan3d(&g->forward,c,b,a,CUFFT_R2C));
-    FFT(cufftPlan3d(&g->inverse,c,b,a,CUFFT_C2R));
+    // Only retain one pair: the VRAM planner budgets one pair of work areas.
+    auto plans=*slot;
+    bool reuse=plans && plans->device==device && plans->a==a && plans->b==b && plans->c==c;
+    if(!reuse){
+        gpu_release_plans(slot);
+        plans=new dw_gpu_plans{device,int(a),int(b),int(c),0,0};
+        FFT(cufftPlan3d(&plans->forward,c,b,a,CUFFT_R2C));
+        FFT(cufftPlan3d(&plans->inverse,c,b,a,CUFFT_C2R));
+        *slot=plans;
+    }
+    g->forward=plans->forward;
+    g->inverse=plans->inverse;
+    if(log) fprintf(log,"cuFFT plans: %s %dx%dx%d; boundary weights: %s\n",
+                    reuse ? "reused" : "created",g->a,g->b,g->c,weighted ? "CUDA" : "off");
     alloc(g->image,m*n*p,image);
     alloc(g->x,g->total,x);
     alloc(g->prev,g->total,x);
     alloc(g->work,g->total);
-    if(weight) alloc(g->weight,g->total,weight);
+    if(weighted) alloc(g->weight,g->total);
     alloc(g->psf,g->freq,psf);
     alloc(g->spectrum,g->freq);
     alloc(g->error,1);
+    if(weighted) prepare_weights(*g);
     return g;
 }
 
@@ -146,6 +181,32 @@ static void convolve(dw_gpu &g,float *input,bool adjoint)
     multiply<<<blocks(g.freq),threads>>>(g,adjoint);
     CUDA(cudaGetLastError());
     FFT(cufftExecC2R(g.inverse,g.spectrum,g.work));
+}
+
+__global__ void make_mask(dw_gpu g)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=g.total) return;
+    g.work[i]=(i%g.a<g.m && (i/g.a)%g.b<g.n && i/(g.a*g.b)<g.p) ? 1.f : 0.f;
+}
+
+__global__ void invert_weights(dw_gpu g)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=g.total) return;
+    // cuFFT's inverse is unnormalized. Apply the CPU Bertero cutoff after scaling.
+    float v=g.work[i]/g.total;
+    g.weight[i]=v>0.01f ? 1.f/v : 0.f;
+}
+
+static void prepare_weights(dw_gpu &g)
+{
+    int grid=blocks(g.total);
+    make_mask<<<grid,threads>>>(g);
+    CUDA(cudaGetLastError());
+    convolve(g,g.work,true);
+    invert_weights<<<grid,threads>>>(g);
+    CUDA(cudaGetLastError());
 }
 
 __global__ void ratio(dw_gpu g,bool idiv)
@@ -207,8 +268,7 @@ void gpu_read(dw_gpu *g,float *dst,int previous)
 
 void gpu_stop(dw_gpu *g)
 {
-    FFT(cufftDestroy(g->forward));
-    FFT(cufftDestroy(g->inverse));
+    // Handles belong to the run, not to the tile.
     CUDA(cudaFree(g->image));
     CUDA(cudaFree(g->x));
     CUDA(cudaFree(g->prev));

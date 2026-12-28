@@ -218,7 +218,7 @@ float * deconvolve_shb(float * restrict im,
 
     float * W = NULL;
     /* Sigma in Bertero's paper, introduced for Eq. 17 */
-    if(s->borderQuality > 0)
+    if(s->borderQuality > 0 && s->method != DW_METHOD_SHBCUDA)
     {
         fftwf_complex * F_one = initial_guess(ff, M, N, P, wM, wN, wP);
         here();
@@ -302,7 +302,8 @@ float * deconvolve_shb(float * restrict im,
 #ifdef DW_CUDA
     dw_gpu *gpu = NULL;
     if(s->method == DW_METHOD_SHBCUDA)
-        gpu = gpu_start(M,N,P,wM,wN,wP,im,x,W,cK);
+        gpu = gpu_start(M,N,P,wM,wN,wP,im,x,s->borderQuality > 0,cK,
+                        &s->cuda_plans,s->log);
 #endif
     while(dw_iterator_next(it) >= 0)
     {

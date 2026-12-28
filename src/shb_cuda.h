@@ -1,14 +1,17 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
 typedef struct dw_gpu dw_gpu;
+typedef struct dw_gpu_plans dw_gpu_plans;
+void gpu_release_plans(dw_gpu_plans **);
 size_t gpu_free_bytes(void);
 size_t gpu_required(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int,size_t);
 dw_gpu *gpu_start(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
-                  const float *,const float *,const float *,const void *);
+                  const float *,const float *,int,const void *,dw_gpu_plans **,FILE *);
 double gpu_step(dw_gpu *,double,float,int,int);
 void gpu_read(dw_gpu *,float *,int);
 void gpu_stop(dw_gpu *);
