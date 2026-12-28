@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <climits>
 #include <utility>
+#include <cstring>
+#include <chrono>
 #if defined(__linux__) && __has_include(<nvml.h>)
 #include <dlfcn.h>
 #include <nvml.h>
@@ -98,7 +100,21 @@ template<class T> static void alloc(T *&dst,size_t n,const void *src=nullptr)
 struct dw_gpu_plans {
     int device,a,b,c;
     cufftHandle forward,inverse;
+    cufftComplex *psf;
+    dw_psf_key key;
 };
+
+
+int gpu_psf_hit(const dw_gpu_plans *plans,int64_t a,int64_t b,int64_t c,dw_psf_key k)
+{
+    if(!plans || !plans->psf || plans->a!=a || plans->b!=b || plans->c!=c)
+        return 0;
+    int device;
+    CUDA(cudaGetDevice(&device));
+    auto old=plans->key;
+    return device==plans->device && old.m==k.m && old.n==k.n && old.p==k.p &&
+           std::memcmp(old.data,k.data,sizeof(float)*k.m*k.n*k.p)==0;
+}
 
 void gpu_release_plans(dw_gpu_plans **slot)
 {
@@ -109,6 +125,8 @@ void gpu_release_plans(dw_gpu_plans **slot)
     if(device!=p->device) CUDA(cudaSetDevice(p->device));
     FFT(cufftDestroy(p->forward));
     FFT(cufftDestroy(p->inverse));
+    CUDA(cudaFree(p->psf));
+    delete[] p->key.data;
     if(device!=p->device) CUDA(cudaSetDevice(device));
     delete p;
     *slot=nullptr;
@@ -118,7 +136,7 @@ static void prepare_weights(dw_gpu &g);
 
 dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
                   const float *image,const float *x,int weighted,const void *psf,
-                  dw_gpu_plans **slot,FILE *log)
+                  dw_psf_key key,dw_gpu_plans **slot,FILE *log)
 {
     if(a<1 || b<1 || c<1 || a>INT_MAX/b/c || (a/2+1)>INT_MAX/b/c){
         fprintf(stderr,"CUDA: unsupported padded volume; use smaller tiles\n");
@@ -138,7 +156,7 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     bool reuse=plans && plans->device==device && plans->a==a && plans->b==b && plans->c==c;
     if(!reuse){
         gpu_release_plans(slot);
-        plans=new dw_gpu_plans{device,int(a),int(b),int(c),0,0};
+        plans=new dw_gpu_plans{device,int(a),int(b),int(c),0,0,nullptr,{}};
         FFT(cufftPlan3d(&plans->forward,c,b,a,CUFFT_R2C));
         FFT(cufftPlan3d(&plans->inverse,c,b,a,CUFFT_C2R));
         *slot=plans;
@@ -152,7 +170,23 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     alloc(g->prev,g->total,x);
     alloc(g->work,g->total);
     if(weighted) alloc(g->weight,g->total);
-    alloc(g->psf,g->freq,psf);
+    // The spectrum is read-only in multiply(). It shares the plans' lifetime.
+    if(psf){
+        size_t count=size_t(key.m)*key.n*key.p;
+        delete[] plans->key.data;
+        float *copy=new float[count];
+        std::memcpy(copy,key.data,count*sizeof(float));
+        plans->key={copy,key.m,key.n,key.p};
+        auto start=std::chrono::steady_clock::now();
+        if(!plans->psf) alloc(plans->psf,g->freq);
+        CUDA(cudaMemcpy(plans->psf,psf,sizeof(cufftComplex)*g->freq,cudaMemcpyHostToDevice));
+        if(log) fprintf(log,"PSF device setup: %.6f s\n",
+            std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
+    } else if(!plans->psf){
+        fprintf(stderr,"CUDA: PSF cache invalidated before use\n");
+        exit(EXIT_FAILURE);
+    }
+    g->psf=plans->psf;
     alloc(g->spectrum,g->freq);
     alloc(g->error,1);
     if(weighted) prepare_weights(*g);
@@ -274,7 +308,6 @@ void gpu_stop(dw_gpu *g)
     CUDA(cudaFree(g->prev));
     CUDA(cudaFree(g->work));
     CUDA(cudaFree(g->weight));
-    CUDA(cudaFree(g->psf));
     CUDA(cudaFree(g->spectrum));
     CUDA(cudaFree(g->error));
     delete g;

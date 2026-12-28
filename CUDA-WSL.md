@@ -33,17 +33,66 @@ Relative L2 error against unmodified upstream CPU SHB (acceptance: below 1e-4):
 | Boundary quality | Relative L2 |
 |---|---:|
 | 0 | 1.1331375e-6 |
-| 1 | 8.9909926e-7 |
-| 2 | 1.3752146e-6 |
+| 1 | 1.9971922e-6 |
+| 2 | 3.5528244e-6 |
 
 ## Scope
 
-CPU: TIFF I/O, PSF preparation, FFTW planning, boundary weights, initialization and
-stopping logic. GPU: resident iterates, extrapolation, forward and adjoint 3D
+CPU: TIFF I/O, PSF preparation and FFT, initialization and stopping logic.
+GPU: boundary weights, resident iterates, extrapolation, forward and adjoint 3D
 cuFFT convolutions, ratio, error reduction and positivity. The final buffer swap
 matches upstream CPU SHB, which returns the previous iterate. Specify multiple
 iterations explicitly. This is not a port of the separate unaccelerated RL method.
 
-Not validated on experimental stacks, tiled processing, very large volumes or
-adaptive stopping. Device memory includes cuFFT workspaces in addition to image
-buffers. No automatic fallback on CUDA allocation errors. No speedup claim.
+For positive boundary quality, CUDA fills the support mask in the existing work
+buffer, applies adjoint convolution, normalizes, then takes the reciprocal only
+above 0.01. Boundary quality 0 skips weights. CPU FFTW and cuFFT can round
+differently; compare float volumes numerically rather than requiring bit equality.
+Each run retains one forward/inverse cuFFT plan pair across consecutive tiles
+on the same device with identical padded dimensions. A change of shape evicts
+the pair before replanning. Inspect
+the output log for 'cuFFT plans: created' and 'cuFFT plans: reused'.
+
+## PSF spectrum cache
+
+The first tile computes the padded, centered PSF transform with FFTW and
+uploads it once. The plan pair owns this read-only device spectrum. The
+cache also keeps one copy of the cropped, normalized real PSF on the host.
+Reuse requires the same device, padded dimensions, PSF dimensions and
+byte-identical PSF samples. A different PSF replaces the spectrum; a new
+plan shape or end of run releases it. No second device spectrum is needed.
+Full diagnostic dumps bypass PSF and boundary weight reuse.
+
+Log entries report lookup time, FFTW planning, padding/centering, forward
+FFT (including in-place layout conversion), and device setup in seconds.
+Set DW_DISABLE_PSF_CACHE=1 for a control run that repeats PSF preparation
+and upload without disabling cuFFT plan reuse. Unset it for normal operation.
+The mixed-size regression test checks two hits and two misses, then forces
+four misses and compares the resulting volumes.
+
+## Automatic VRAM selection
+
+Omit --tilesize for automatic planning. The planner queries cudaMemGetInfo and,
+when available on Linux/WSL, NVML for the same GPU UUID, takes the lower free
+memory reading and reserves 15%. It checks the unpartitioned job first, then
+balanced XY divisions, including edge halos, actual PSF cropping, SHB buffers
+and both cuFFT work areas. It tests each distinct shape before loading the
+full TIFF. The result is logged. --tilesize N overrides selection and
+--tilesize 0 forces the full volume. --tilepad sets the overlap.
+
+Use --cuda-latest to save update N after --iter N. Without it the upstream
+SHB convention returns N-1. To validate N updates against the original CPU
+binary, request N+1 there. Example:
+
+```bash
+~/dw-build-cuda/dw --method shbcuda --cuda-latest --iter 50 --float \
+  --threads 10 --noplan --bq 1 --tilepad 32 --out result50.tif image.tif psf.tif
+```
+
+The memory check is a snapshot, not a reservation. Other processes can still
+consume memory after planning. No mid-run retry on allocation failure. If the
+full image exceeds the budget and the options require an untiled job, it stops
+instead of silently skipping preprocessing. Adaptive stopping is not validated.
+Tiling changes local background estimates and blending, so compare iteration
+counts using identical layouts. Run util/check_cuda.sh with bash to test all
+border modes, latest-update selection and forced full-volume operation.

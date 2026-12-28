@@ -1,4 +1,5 @@
 #include "method_shb.h"
+#include "dw_util.h"
 
 
 #include "fim.h"
@@ -175,45 +176,61 @@ float * deconvolve_shb(float * restrict im,
             M, N, P, pM, pN, pP, wM, wN, wP, wMNP);
     fflush(s->log);
 
-    //myfftw_stop(); nope that was not the problem
-    //myfftw_start(s->nThreads_FFT, s->verbosity, s->log);
-    dw_fft * ff = dw_fft_new(s->nThreads_FFT, s->verbosity, s->log, wM, wN, wP, s->fftw3_planning);
-
-    if(s->verbosity > 0)
+    dw_fft *ff = NULL;
+    fftwf_complex *cK = NULL;
+    struct timespec begin, checked, planned, prepared, transformed;
+    dw_gettime(&begin);
+    int hit = 0;
+#ifdef DW_CUDA
+    dw_psf_key key = {psf,pM,pN,pP};
+    if(s->method == DW_METHOD_SHBCUDA && !s->fulldump && !getenv("DW_DISABLE_PSF_CACHE"))
+        hit = gpu_psf_hit(s->cuda_plans,wM,wN,wP,key);
+#endif
+    dw_gettime(&checked);
+    if(!hit)
     {
-        printf("Iterating "); fflush(stdout);
+        ff = dw_fft_new(s->nThreads_FFT, s->verbosity, s->log, wM, wN, wP, s->fftw3_planning);
+        dw_gettime(&planned);
+        // cK : "full size" fft of the PSF
+        float * Z = fim_malloc(wMNP*sizeof(float));
+        memset(Z, 0, wMNP*sizeof(float));
+        /* Insert the psf into the bigger Z */
+        fim_insert(Z, wM, wN, wP,
+                   psf, pM, pN, pP);
+
+
+        /* Shift the PSF so that the mid is at (0,0,0) */
+        int64_t midM, midN, midP = -1;
+        fim_argmax(Z, wM, wN, wP, &midM, &midN, &midP);
+        //printf("max(PSF) = %f\n", fim_max(Z, wM*wN*wP));
+        //printf("PSF(%ld, %ld, %ld) = %f\n", midM, midN, midP, Z[midM + wM*midN + wM*wN*midP]);
+        fim_circshift(Z, wM, wN, wP, -midM, -midN, -midP);
+        if(Z[0] != fim_max(Z, wM*wN*wP))
+        {
+            printf("Something went wrong here, the max of the PSF is in the wrong place\n");
+            exit(1);
+        }
+
+        if(s->fulldump)
+        {
+            printf("Dumping to fullPSF.tif\n");
+            fim_tiff_write_float(ftif, "fullPSF.tif", Z, NULL, wM, wN, wP);
+        }
+
+        dw_gettime(&prepared);
+        cK = fft_and_free(ff, Z, wM, wN, wP);
+        dw_gettime(&transformed);
+        if(s->method == DW_METHOD_SHBCUDA)
+            fprintf(s->log,"PSF miss: plan %.6f prep %.6f FFT %.6f s\n",
+                    timespec_diff(&planned,&checked), timespec_diff(&prepared,&planned),
+                    timespec_diff(&transformed,&prepared));
     }
-
-    // cK : "full size" fft of the PSF
-    float * Z = fim_malloc(wMNP*sizeof(float));
-    memset(Z, 0, wMNP*sizeof(float));
-    /* Insert the psf into the bigger Z */
-    fim_insert(Z, wM, wN, wP,
-               psf, pM, pN, pP);
-
-    fim_free(psf);
-
-    /* Shift the PSF so that the mid is at (0,0,0) */
-    int64_t midM, midN, midP = -1;
-    fim_argmax(Z, wM, wN, wP, &midM, &midN, &midP);
-    //printf("max(PSF) = %f\n", fim_max(Z, wM*wN*wP));
-    //printf("PSF(%ld, %ld, %ld) = %f\n", midM, midN, midP, Z[midM + wM*midN + wM*wN*midP]);
-    fim_circshift(Z, wM, wN, wP, -midM, -midN, -midP);
-    if(Z[0] != fim_max(Z, wM*wN*wP))
-    {
-        printf("Something went wrong here, the max of the PSF is in the wrong place\n");
-        exit(1);
-    }
-
-    if(s->fulldump)
-    {
-        printf("Dumping to fullPSF.tif\n");
-        fim_tiff_write_float(ftif, "fullPSF.tif", Z, NULL, wM, wN, wP);
-    }
-
-    here();
-    fftwf_complex * cK = fft_and_free(ff, Z, wM, wN, wP);
-    here();
+    if(s->method == DW_METHOD_SHBCUDA)
+        fprintf(s->log,"PSF cache: %s lookup %.6f s\n",hit ? "hit" : "miss",
+                timespec_diff(&checked,&begin));
+    else
+        fim_free(psf);
+    if(s->verbosity > 0) { printf("Iterating "); fflush(stdout); }
     putdot(s);
 
     float * W = NULL;
@@ -302,8 +319,13 @@ float * deconvolve_shb(float * restrict im,
 #ifdef DW_CUDA
     dw_gpu *gpu = NULL;
     if(s->method == DW_METHOD_SHBCUDA)
+    {
         gpu = gpu_start(M,N,P,wM,wN,wP,im,x,s->borderQuality > 0,cK,
-                        &s->cuda_plans,s->log);
+                        key,&s->cuda_plans,s->log);
+        fim_free(psf);
+        if(cK) fim_free(cK);
+        cK = NULL;
+    }
 #endif
     while(dw_iterator_next(it) >= 0)
     {
@@ -436,7 +458,7 @@ float * deconvolve_shb(float * restrict im,
     {
         fim_free(W); /* Allocated as P1 */
     }
-    fim_free(cK);
+    if(cK) fim_free(cK);
 
     if(s->fulldump)
     {
@@ -451,7 +473,7 @@ float * deconvolve_shb(float * restrict im,
         fim_free(x);
     }
 
-    dw_fft_destroy(ff);
+    if(ff) dw_fft_destroy(ff);
     ff = NULL;
     fim_tiff_destroy(ftif);
     return out;
