@@ -353,6 +353,10 @@ set(dw_bw_SOURCES
     # when the machine has no toolkit or driver. The driver is probed later.
     if(UNIX AND TARGET CUDA::cufft_static AND TARGET CUDA::cudart_static)
       set_target_properties(dw dw_cuda PROPERTIES CUDA_RUNTIME_LIBRARY Static)
+      # Static cuFFT includes relocatable callback code. Resolve its device
+      # registration symbols before the host linker builds the C executable.
+      set_target_properties(dw_cuda PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+      set_target_properties(dw PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS ON)
       target_link_libraries(dw_cuda PRIVATE CUDA::cufft_static CUDA::cudart_static ${CMAKE_DL_LIBS})
     else()
       target_link_libraries(dw_cuda PRIVATE CUDA::cufft CUDA::cudart ${CMAKE_DL_LIBS})
