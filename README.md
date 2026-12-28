@@ -52,6 +52,28 @@ If the requested GPU method is unavailable, Deconwolf reports an error
 instead of switching backends. See [runtime selection](CUDA-WSL.md#runtime-selection)
 for diagnostic switches and the `--cuda-latest` iteration convention.
 
+### Experimental CUDA FFT tuning
+
+Add `--cuda-fft-auto` to a CUDA-enabled build, for example:
+
+```sh
+dw --gpu --cuda-fft-auto --cuda-latest --iter 50 --float --noplan --bq 1 --out tuned.tif image.tif psf.tif
+```
+
+After tile sizing, CUDA times the original grid and nearby smooth sizes
+using a warm-up and three forward/inverse pairs per candidate. Extra volume
+is capped at 20%. The memory check includes both cuFFT workspaces and
+reserves 15% of free VRAM. The log lists trial times, selected dimensions,
+estimated peak memory and cache hits. Decisions are reused within the
+process, not written to disk. The fastest FFT pair need not give the fastest
+whole job, especially for short runs.
+
+**Extra padding can change the reconstruction**, including boundary weights
+and the starting estimate. Timing noise can also change the winning grid.
+Leave this option off for the original grid or reproducible comparisons.
+It does not affect periodic boundaries (`--bq 0`), CPU or OpenCL execution.
+The separate `--noplan` option controls FFTW, not cuFFT tuning.
+
 ## Upstream resources
 
 To get started, please see the [documentation](https://elgw.github.io/deconwolf/).

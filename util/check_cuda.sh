@@ -40,6 +40,17 @@ args=(--iter 12 --float --threads 2 --verbose 0 --bq 1 --tilesize 40 --tilepad 5
 test "$(grep -c 'cuFFT plans: created' tiled_gpu.tif.log.txt)" -ge 2
 test "$(grep -c 'boundary weights: CUDA' tiled_gpu.tif.log.txt)" -eq 4
 test "$(grep -c 'PSF cache: hit' tiled_gpu.tif.log.txt)" -eq 2
+# Two distinct edge shapes, each used twice. Do not assert a specific
+# winner: trial timing varies by device and padding changes the SHB domain.
+"$gpu" --method shbcuda --cuda-fft-auto --out tuned.tif "${args[@]}"
+test "$(grep -c '^CUDA FFT selected:' tuned.tif.log.txt)" -eq 2
+test "$(grep -c '^CUDA FFT cache hit:' tuned.tif.log.txt)" -eq 2
+test "$(grep -c '^CUDA FFT trial:' tuned.tif.log.txt)" -ge 4
+./check tuned.tif tuned.tif # Validate shape, finite pixels and nonzero norm.
+# A periodic convolution must keep the original grid, even when requested.
+"$gpu" --method shbcuda --cuda-fft-auto --bq 0 --iter 12 --float --threads 2 --verbose 0 --out periodic.tif image.tif psf.tif
+if grep -q '^CUDA FFT' periodic.tif.log.txt; then exit 1; fi
+./check gpu0.tif periodic.tif
 test "$(grep -c 'PSF cache: miss' tiled_gpu.tif.log.txt)" -eq 2
 test "$(grep -c 'Tile buffers: reused; weight cache: hit' tiled_gpu.tif.log.txt)" -eq 2
 test "$(grep -c 'Tile buffers: allocated; weight cache: miss' tiled_gpu.tif.log.txt)" -eq 2
