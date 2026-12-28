@@ -57,6 +57,7 @@ project(deconwolf
 set (CMAKE_C_STANDARD 99)
 
 option (ENABLE_GPU "Enable GPU/OpenCL" ON)
+option (ENABLE_CUDA "Build the NVIDIA cuFFT SHB backend" OFF)
 option (ENABLE_NATIVE_OPTIMIZATION "Enable non-portable optimizations" OFF)
 
 # UNIX, WIN32, WINRT, CYGWIN, APPLE are environment variables
@@ -340,6 +341,16 @@ set(dw_bw_SOURCES
     set_property(DIRECTORY PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
   endif()
 
+  if(ENABLE_CUDA)
+    cmake_minimum_required(VERSION 3.18)
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    add_library(dw_cuda STATIC src/shb_cuda.cu)
+    set_target_properties(dw_cuda PROPERTIES CUDA_STANDARD 17 INTERPROCEDURAL_OPTIMIZATION FALSE)
+    target_link_libraries(dw_cuda PRIVATE CUDA::cufft CUDA::cudart)
+    target_link_libraries(dw PRIVATE dw_cuda)
+    target_compile_definitions(dw PRIVATE DW_CUDA)
+  endif()
   set(CMAKE_BUILD_WITH_INSTALL_RPATH 1)
 
   include(GNUInstallDirs)

@@ -1,0 +1,154 @@
+#include "shb_cuda.h"
+#include <cuda_runtime.h>
+#include <cufft.h>
+#include <cstdio>
+#include <cstdlib>
+#include <climits>
+#include <utility>
+
+// Fatal errors follow the CLI's existing processing-error convention.
+#define CUDA(call) do { cudaError_t e_=(call); if(e_!=cudaSuccess){ \
+    fprintf(stderr,"%s: %s\n",#call,cudaGetErrorString(e_)); exit(EXIT_FAILURE); } } while(0)
+#define FFT(call) do { cufftResult r_=(call); if(r_!=CUFFT_SUCCESS){ \
+    fprintf(stderr,"%s: cuFFT error %d\n",#call,int(r_)); exit(EXIT_FAILURE); } } while(0)
+
+struct dw_gpu {
+    int m,n,p,a,b,c,total,freq;
+    float *image,*x,*prev,*work,*weight;
+    cufftComplex *psf,*spectrum;
+    cufftHandle forward,inverse;
+    double *error;
+};
+constexpr int threads=256;
+static int blocks(int n) { return 1+(n-1)/threads; }
+
+template<class T> static void alloc(T *&dst,size_t n,const void *src=nullptr)
+{
+    CUDA(cudaMalloc(&dst,n*sizeof(T)));
+    if(src) CUDA(cudaMemcpy(dst,src,n*sizeof(T),cudaMemcpyHostToDevice));
+}
+
+dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
+                  const float *image,const float *x,const float *weight,const void *psf)
+{
+    if(a<1 || b<1 || c<1 || a>INT_MAX/b/c || (a/2+1)>INT_MAX/b/c){
+        fprintf(stderr,"CUDA: unsupported padded volume; use smaller tiles\n");
+        exit(EXIT_FAILURE);
+    }
+    int device;
+    cudaDeviceProp prop;
+    CUDA(cudaGetDevice(&device));
+    CUDA(cudaGetDeviceProperties(&prop,device));
+    fprintf(stderr,"SHB CUDA/cuFFT: %s\n",prop.name);
+    auto g=new dw_gpu{};
+    g->m=m; g->n=n; g->p=p; g->a=a; g->b=b; g->c=c;
+    g->total=a*b*c; g->freq=(a/2+1)*b*c;
+    // Deconwolf stores X contiguously. cuFFT reduces the last dimension.
+    FFT(cufftPlan3d(&g->forward,c,b,a,CUFFT_R2C));
+    FFT(cufftPlan3d(&g->inverse,c,b,a,CUFFT_C2R));
+    alloc(g->image,m*n*p,image);
+    alloc(g->x,g->total,x);
+    alloc(g->prev,g->total,x);
+    alloc(g->work,g->total);
+    if(weight) alloc(g->weight,g->total,weight);
+    alloc(g->psf,g->freq,psf);
+    alloc(g->spectrum,g->freq);
+    alloc(g->error,1);
+    return g;
+}
+
+__global__ void extrapolate(dw_gpu g,double alpha,float bg)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<g.total)
+        g.prev[i]=fmaxf(bg,float(g.x[i]+alpha*(g.x[i]-g.prev[i])));
+}
+
+__global__ void multiply(dw_gpu g,bool adjoint)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=g.freq) return;
+    cufftComplex h=g.psf[i],z=g.spectrum[i];
+    if(adjoint) h.y=-h.y;
+    g.spectrum[i]=make_float2(z.x*h.x-z.y*h.y,z.x*h.y+z.y*h.x);
+}
+
+static void convolve(dw_gpu &g,float *input,bool adjoint)
+{
+    FFT(cufftExecR2C(g.forward,input,g.spectrum));
+    multiply<<<blocks(g.freq),threads>>>(g,adjoint);
+    CUDA(cudaGetLastError());
+    FFT(cufftExecC2R(g.inverse,g.spectrum,g.work));
+}
+
+__global__ void ratio(dw_gpu g,bool idiv)
+{
+    __shared__ double sum[threads];
+    int t=threadIdx.x,i=blockIdx.x*blockDim.x+t;
+    double e=0;
+    if(i<g.total){
+        int x=i%g.a,y=(i/g.a)%g.b,z=i/(g.a*g.b);
+        float r=0;
+        if(x<g.m && y<g.n && z<g.p){
+            float obs=g.image[x+g.m*(y+g.n*z)], est=g.work[i]/g.total;
+            double d=double(obs)-est;
+            if(!idiv) e=d*d;
+            else if(obs>0 && est>0) e=double(obs)*logf(float(double(obs)/est))-d;
+            r=obs/(fabsf(est)<1e-6f ? copysignf(1e-6f,est) : est);
+        }
+        g.work[i]=r;
+    }
+    sum[t]=e;
+    __syncthreads();
+    for(int k=threads/2;k;k/=2){
+        if(t<k) sum[t]+=sum[t+k];
+        __syncthreads();
+    }
+    if(!t) atomicAdd(g.error,sum[0]);
+}
+
+__global__ void update(dw_gpu g,float bg,bool positive)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=g.total) return;
+    float v=(g.work[i]/g.total)*(g.prev[i]*(g.weight ? g.weight[i] : 1.f));
+    g.prev[i]=positive && v<bg ? bg : v;
+}
+
+double gpu_step(dw_gpu *g,double alpha,float bg,int positive,int idiv)
+{
+    int grid=blocks(g->total);
+    extrapolate<<<grid,threads>>>(*g,alpha,bg);
+    CUDA(cudaGetLastError());
+    convolve(*g,g->prev,false);
+    CUDA(cudaMemset(g->error,0,sizeof(double)));
+    ratio<<<grid,threads>>>(*g,idiv);
+    CUDA(cudaGetLastError());
+    convolve(*g,g->work,true);
+    update<<<grid,threads>>>(*g,bg,positive);
+    CUDA(cudaGetLastError());
+    std::swap(g->x,g->prev);
+    double error;
+    CUDA(cudaMemcpy(&error,g->error,sizeof(error),cudaMemcpyDeviceToHost));
+    return float(error/(g->m*g->n*g->p));
+}
+
+void gpu_read(dw_gpu *g,float *dst,int previous)
+{
+    CUDA(cudaMemcpy(dst,previous ? g->prev : g->x,g->total*sizeof(float),cudaMemcpyDeviceToHost));
+}
+
+void gpu_stop(dw_gpu *g)
+{
+    FFT(cufftDestroy(g->forward));
+    FFT(cufftDestroy(g->inverse));
+    CUDA(cudaFree(g->image));
+    CUDA(cudaFree(g->x));
+    CUDA(cudaFree(g->prev));
+    CUDA(cudaFree(g->work));
+    CUDA(cudaFree(g->weight));
+    CUDA(cudaFree(g->psf));
+    CUDA(cudaFree(g->spectrum));
+    CUDA(cudaFree(g->error));
+    delete g;
+}

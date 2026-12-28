@@ -53,6 +53,7 @@ typedef enum {
     DW_METHOD_RL, /* Richardson Lucy */
     DW_METHOD_ID, /* Identity/nothing. For checking image loading/saving. */
     DW_METHOD_SHB, /* Wang and Miller, Scaled Heavy Ball */
+    DW_METHOD_SHBCUDA,
 #ifdef OPENCL
     DW_METHOD_SHBCL, /* GPU used only for FFT */
     DW_METHOD_SHBCL2, /* GPU used as much as possible */

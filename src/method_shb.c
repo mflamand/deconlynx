@@ -3,6 +3,9 @@
 
 #include "fim.h"
 #include "fft.h"
+#ifdef DW_CUDA
+#include "shb_cuda.h"
+#endif
 
 //#define here() printf("\n%s %s %d\n", __FILE__, __FUNCTION__, __LINE__);
 #define here() ;
@@ -296,12 +299,20 @@ float * deconvolve_shb(float * restrict im,
 
 
     dw_iterator_t * it = dw_iterator_new(s);
+#ifdef DW_CUDA
+    dw_gpu *gpu = NULL;
+    if(s->method == DW_METHOD_SHBCUDA)
+        gpu = gpu_start(M,N,P,wM,wN,wP,im,x,W,cK);
+#endif
     while(dw_iterator_next(it) >= 0)
     {
         here();
         if(s->iterdump > 0){
             if(it->iter % s->iterdump == 0)
             {
+#ifdef DW_CUDA
+                if(gpu) gpu_read(gpu,x,0);
+#endif
                 float * temp = fim_subregion(x, wM, wN, wP, M, N, P);
                 if(s->offset > 0)
                 {
@@ -328,6 +339,20 @@ float * deconvolve_shb(float * restrict im,
         double alpha = ((float) it->iter-1.0)/((float) it->iter+2.0);
         alpha < 0 ? alpha = 0: 0;
         alpha > s->alphamax ? alpha = s->alphamax : 0;
+#ifdef DW_CUDA
+        if(gpu)
+        {
+            double err = gpu_step(gpu,alpha,s->bg,s->positivity,s->metric == DW_METRIC_IDIV);
+            dw_iterator_set_error(it,err);
+            dw_iterator_show(it,s);
+            if(s->tsv)
+            {
+                gpu_read(gpu,x,0);
+                benchmark_write(s,it->iter,it->error,x,M,N,P,wM,wN,wP);
+            }
+            continue;
+        }
+#endif
 
 
 #pragma omp parallel for shared(p, x, xp)
@@ -381,6 +406,14 @@ float * deconvolve_shb(float * restrict im,
 
     } /* End of main loop */
     dw_iterator_free(it);
+#ifdef DW_CUDA
+    if(gpu)
+    {
+        /* Match the upstream final swap: return the previous iterate. */
+        gpu_read(gpu,xp,1);
+        gpu_stop(gpu);
+    }
+#endif
 
     {
         /* Swap back so that x is the final iteration */

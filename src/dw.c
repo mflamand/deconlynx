@@ -518,6 +518,9 @@ void dw_opts_fprint(FILE *f, dw_opts * s)
     case DW_METHOD_SHB:
         fprintf(f, "method: Scaled Heavy Ball (SHB)\n");
         break;
+    case DW_METHOD_SHBCUDA:
+        fprintf(f, "method: Scaled Heavy Ball + CUDA (cuFFT)\n");
+        break;
 #ifdef OPENCL
     case DW_METHOD_SHBCL:
         fprintf(f, "method: Scaled Heavy Ball + OpenCL for FFT (SHBCL)\n");
@@ -963,6 +966,9 @@ int dw_opts_enable_gpu(dw_opts * s)
         s->method = DW_METHOD_SHBCL2;
         s->fun = &deconvolve_shb_cl2;
     }
+#elif defined(DW_CUDA)
+    if(s->method == DW_METHOD_SHB)
+        s->method = DW_METHOD_SHBCUDA;
 #else
     printf("WARNING: dw was not compiled with GPU support\n");
     return EXIT_FAILURE;
@@ -1233,6 +1239,18 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
                 known_method = 1;
             }
 #endif
+            if(strcmp(optarg, "shbcuda") == 0)
+            {
+#ifdef DW_CUDA
+                s->method = DW_METHOD_SHBCUDA;
+                s->fun = &deconvolve_shb;
+                if(!prefix_set) sprintf(s->prefix, "shbcuda");
+                known_method = 1;
+#else
+                fprintf(stderr, "Rebuild with -DENABLE_CUDA=ON to use shbcuda\n");
+                exit(EXIT_FAILURE);
+#endif
+            }
             if(known_method == 0)
             {
                 fprintf(stderr, "--method %s is unknown. Please specify ",  optarg);
@@ -1653,7 +1671,14 @@ void dw_usage(__attribute__((unused)) const int argc, char ** argv, const dw_opt
            "Try to do a speed-for-memory trade off by using a N pixels larger\n\t"
            "job size that is better suited for FFT.\n");
     printf("  --method name\n\t"
-           "Select what method to use. Valid options: rl, shb, shbcl2\n");
+           "Select a method: rl, shb, id"
+#ifdef OPENCL
+           ", shbcl, shbcl2"
+#endif
+#ifdef DW_CUDA
+           ", shbcuda (NVIDIA CUDA)"
+#endif
+           "\n");
     printf("  --start_id\n\t"
            "Set the input image as the initial guess\n");
     printf("  --start_flat\n\t"
