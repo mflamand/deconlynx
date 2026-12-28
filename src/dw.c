@@ -2559,10 +2559,8 @@ fftwf_complex * initial_guess(dw_fft * ff, const int64_t M, const int64_t N, con
     //fim_tiff_write_float("one.tif", one, NULL, wM, wN, wP);
     //  writetif("one.tif", one, wM, wN, wP);
 
-    fftwf_complex * Fone = fft(ff, one, wM, wN, wP);
-
-    fim_free(one);
-    return Fone;
+    // The mask is disposable, so let the FFT reuse its buffer when enabled.
+    return fft_and_free(ff, one, wM, wN, wP);
 }
 
 static void dw_set_omp_threads(const dw_opts *s)
