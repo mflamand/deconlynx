@@ -19,7 +19,6 @@ dw_gpu *gpu_start(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
                   const float *,const float *,int,const void *,dw_psf_key,dw_gpu_plans **,FILE *);
 double gpu_step(dw_gpu *,double,float,int,int);
 void gpu_read(dw_gpu *,float *,int);
-void gpu_stop(dw_gpu *);
 #ifdef __cplusplus
 }
 #endif

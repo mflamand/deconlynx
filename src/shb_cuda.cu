@@ -102,8 +102,10 @@ struct dw_gpu_plans {
     cufftHandle forward,inverse;
     cufftComplex *psf;
     dw_psf_key key;
+    dw_gpu *tile;
 };
 
+static void free_tile(dw_gpu *g);
 
 int gpu_psf_hit(const dw_gpu_plans *plans,int64_t a,int64_t b,int64_t c,dw_psf_key k)
 {
@@ -123,6 +125,7 @@ void gpu_release_plans(dw_gpu_plans **slot)
     int device;
     CUDA(cudaGetDevice(&device));
     if(device!=p->device) CUDA(cudaSetDevice(p->device));
+    free_tile(p->tile);
     FFT(cufftDestroy(p->forward));
     FFT(cufftDestroy(p->inverse));
     CUDA(cudaFree(p->psf));
@@ -147,29 +150,48 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     CUDA(cudaGetDevice(&device));
     CUDA(cudaGetDeviceProperties(&prop,device));
     fprintf(stderr,"SHB CUDA/cuFFT: %s\n",prop.name);
-    auto g=new dw_gpu{};
-    g->m=m; g->n=n; g->p=p; g->a=a; g->b=b; g->c=c;
-    g->total=a*b*c; g->freq=(a/2+1)*b*c;
     // Deconwolf stores X contiguously. cuFFT reduces the last dimension.
     // Only retain one pair: the VRAM planner budgets one pair of work areas.
     auto plans=*slot;
     bool reuse=plans && plans->device==device && plans->a==a && plans->b==b && plans->c==c;
     if(!reuse){
         gpu_release_plans(slot);
-        plans=new dw_gpu_plans{device,int(a),int(b),int(c),0,0,nullptr,{}};
+        plans=new dw_gpu_plans{device,int(a),int(b),int(c),0,0,nullptr,{},nullptr};
         FFT(cufftPlan3d(&plans->forward,c,b,a,CUFFT_R2C));
         FFT(cufftPlan3d(&plans->inverse,c,b,a,CUFFT_C2R));
         *slot=plans;
     }
-    g->forward=plans->forward;
-    g->inverse=plans->inverse;
+    // A single workspace is borrowed by serial tiles. A padded shape match
+    // alone is insufficient: the support mask uses the unpadded dimensions.
+    auto g=plans->tile;
+    bool buffers=g && g->m==m && g->n==n && g->p==p &&
+                 bool(g->weight)==bool(weighted) && !std::getenv("DW_DISABLE_TILE_CACHE");
+    // A non-null spectrum means the PSF has been regenerated, even if its
+    // dimensions did not change. Never reuse weights in that case.
+    bool weights=weighted && buffers && !psf && !std::getenv("DW_DISABLE_WEIGHT_CACHE");
+    if(!buffers){
+        free_tile(g);
+        plans->tile=g=new dw_gpu{};
+        g->m=m; g->n=n; g->p=p; g->a=a; g->b=b; g->c=c;
+        g->total=a*b*c; g->freq=(a/2+1)*b*c;
+        g->forward=plans->forward;
+        g->inverse=plans->inverse;
+        alloc(g->image,m*n*p);
+        alloc(g->x,g->total);
+        alloc(g->prev,g->total);
+        alloc(g->work,g->total);
+        if(weighted) alloc(g->weight,g->total);
+        alloc(g->spectrum,g->freq);
+        alloc(g->error,1);
+    }
     if(log) fprintf(log,"cuFFT plans: %s %dx%dx%d; boundary weights: %s\n",
                     reuse ? "reused" : "created",g->a,g->b,g->c,weighted ? "CUDA" : "off");
-    alloc(g->image,m*n*p,image);
-    alloc(g->x,g->total,x);
-    alloc(g->prev,g->total,x);
-    alloc(g->work,g->total);
-    if(weighted) alloc(g->weight,g->total);
+    if(log) fprintf(log,"Tile buffers: %s; weight cache: %s\n",
+                    buffers ? "reused" : "allocated",!weighted ? "off" : weights ? "hit" : "miss");
+    // gpu_step swaps the pointers. Reset both regardless of iteration parity.
+    CUDA(cudaMemcpy(g->image,image,sizeof(float)*m*n*p,cudaMemcpyHostToDevice));
+    CUDA(cudaMemcpy(g->x,x,sizeof(float)*g->total,cudaMemcpyHostToDevice));
+    CUDA(cudaMemcpy(g->prev,g->x,sizeof(float)*g->total,cudaMemcpyDeviceToDevice));
     // The spectrum is read-only in multiply(). It shares the plans' lifetime.
     if(psf){
         size_t count=size_t(key.m)*key.n*key.p;
@@ -187,9 +209,7 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
         exit(EXIT_FAILURE);
     }
     g->psf=plans->psf;
-    alloc(g->spectrum,g->freq);
-    alloc(g->error,1);
-    if(weighted) prepare_weights(*g);
+    if(weighted && !weights) prepare_weights(*g);
     return g;
 }
 
@@ -300,8 +320,9 @@ void gpu_read(dw_gpu *g,float *dst,int previous)
     CUDA(cudaMemcpy(dst,previous ? g->prev : g->x,g->total*sizeof(float),cudaMemcpyDeviceToHost));
 }
 
-void gpu_stop(dw_gpu *g)
+static void free_tile(dw_gpu *g)
 {
+    if(!g) return;
     // Handles belong to the run, not to the tile.
     CUDA(cudaFree(g->image));
     CUDA(cudaFree(g->x));

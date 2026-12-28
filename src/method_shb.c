@@ -434,7 +434,7 @@ float * deconvolve_shb(float * restrict im,
     {
         /* Match the upstream final swap: return the previous iterate. */
         gpu_read(gpu,xp,!s->cuda_latest);
-        gpu_stop(gpu);
+        /* The run owns this workspace until a shape change or final cleanup. */
     }
 #endif
 

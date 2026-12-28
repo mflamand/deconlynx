@@ -70,6 +70,22 @@ and upload without disabling cuFFT plan reuse. Unset it for normal operation.
 The mixed-size regression test checks two hits and two misses, then forces
 four misses and compares the resulting volumes.
 
+## GPU workspace and boundary weights
+
+Each run keeps one tile workspace. Consecutive tiles reuse device allocations
+when the device, padded dimensions, original tile dimensions and weighted vs.
+unweighted mode match. The current image and initial estimate are uploaded
+each time; a device copy initializes the previous estimate. Scratch buffers
+are overwritten before use. The read-only boundary weights are reused only
+on a PSF cache hit with a matching workspace. Boundary quality 0 skips weights.
+Incompatible allocations are released before replacement. The final workspace
+is freed at run cleanup, not retained across images or processes.
+
+The log reports Tile buffers: allocated/reused and weight cache: miss/hit/off.
+Set DW_DISABLE_WEIGHT_CACHE=1 to recompute weights while reusing buffers.
+Set DW_DISABLE_TILE_CACHE=1 to replace the workspace and rebuild weights on
+each tile while keeping plan and PSF caching. Unset both for normal operation.
+
 ## Automatic VRAM selection
 
 Omit --tilesize for automatic planning. The planner queries cudaMemGetInfo and,

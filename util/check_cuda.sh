@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-unset DW_DISABLE_PSF_CACHE
+unset DW_DISABLE_PSF_CACHE DW_DISABLE_TILE_CACHE DW_DISABLE_WEIGHT_CACHE
 gpu=$(realpath "$1")
 cpu=$(realpath "${2:-$1}")
 tmp=$(mktemp -d)
@@ -29,7 +29,24 @@ test "$(grep -c 'cuFFT plans: created' tiled_gpu.tif.log.txt)" -ge 2
 test "$(grep -c 'boundary weights: CUDA' tiled_gpu.tif.log.txt)" -eq 4
 test "$(grep -c 'PSF cache: hit' tiled_gpu.tif.log.txt)" -eq 2
 test "$(grep -c 'PSF cache: miss' tiled_gpu.tif.log.txt)" -eq 2
+test "$(grep -c 'Tile buffers: reused; weight cache: hit' tiled_gpu.tif.log.txt)" -eq 2
+test "$(grep -c 'Tile buffers: allocated; weight cache: miss' tiled_gpu.tif.log.txt)" -eq 2
 DW_DISABLE_PSF_CACHE=1 "$gpu" --method shbcuda --out uncached.tif "${args[@]}"
 test "$(grep -c 'PSF cache: miss' uncached.tif.log.txt)" -eq 4
+test "$(grep -c 'weight cache: miss' uncached.tif.log.txt)" -eq 4
 ./check tiled_gpu.tif uncached.tif
+DW_DISABLE_WEIGHT_CACHE=1 "$gpu" --method shbcuda --out fresh.tif "${args[@]}"
+test "$(grep -c 'Tile buffers: reused; weight cache: miss' fresh.tif.log.txt)" -eq 2
+./check tiled_gpu.tif fresh.tif
+# Odd update counts swap the iterate pointers before the next tile starts.
+for q in 0 2; do
+    args=(--method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq "$q" --tilesize 40 --tilepad 5 image.tif psf.tif)
+    "$gpu" --out "reuse$q.tif" "${args[@]}"
+    DW_DISABLE_TILE_CACHE=1 "$gpu" --out "new$q.tif" "${args[@]}"
+    test "$(grep -c 'Tile buffers: reused' "reuse$q.tif.log.txt")" -eq 2
+    test "$(grep -c 'Tile buffers: allocated' "new$q.tif.log.txt")" -eq 4
+    ./check "reuse$q.tif" "new$q.tif"
+done
+test "$(grep -c 'weight cache: off' reuse0.tif.log.txt)" -eq 4
+test "$(grep -c 'weight cache: hit' reuse2.tif.log.txt)" -eq 2
 if ./check image.tif cpu2.tif >/dev/null 2>&1; then echo "No change from input"; exit 1; fi
