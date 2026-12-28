@@ -142,6 +142,131 @@ void gpu_release_plans(dw_gpu_plans **slot)
     *slot=nullptr;
 }
 
+// Keep timing decisions across images in one invocation, but never hold a
+// second tile workspace. The input shape matters for the VRAM estimate.
+struct grid {
+    int x,y,z;
+    bool operator==(grid r) const { return x==r.x && y==r.y && z==r.z; }
+    size_t volume() const { return size_t(x)*y*z; }
+};
+struct dw_fft_choices {
+    struct entry { int device; grid input,base,pick; size_t bytes; };
+    entry entries[16];
+    int next;
+};
+void gpu_free_choices(dw_fft_choices **cache)
+{
+    delete *cache;
+    *cache=nullptr;
+}
+
+// Stop at 12.5% extra length; the joint volume limit below is stricter.
+static int smooth_length(int base,int largest,int alignment)
+{
+    for(int64_t n=base;n<=base+int64_t(base)/8 && n<=INT_MAX;n++){
+        if(n%alignment) continue;
+        int64_t rest=n;
+        const int primes[]={2,3,5,7};
+        for(int p:primes)
+            if(p<=largest) while(rest%p==0) rest/=p;
+        if(rest==1) return int(n);
+    }
+    return base;
+}
+
+// Trial plans and buffers are temporary. A failed trial is not a reason
+// to abort a job for which the original layout already passed preflight.
+static double pair_ms(grid d)
+{
+    cufftHandle f=0,r=0;
+    float *real=nullptr;
+    cufftComplex *freq=nullptr;
+    double ms=0;
+    size_t bytes=d.volume()*sizeof(float);
+    if(cufftPlan3d(&f,d.z,d.y,d.x,CUFFT_R2C)==CUFFT_SUCCESS &&
+       cufftPlan3d(&r,d.z,d.y,d.x,CUFFT_C2R)==CUFFT_SUCCESS &&
+       cudaMalloc(&real,bytes)==cudaSuccess &&
+       cudaMalloc(&freq,sizeof(*freq)*size_t(d.x/2+1)*d.y*d.z)==cudaSuccess &&
+       cudaMemset(real,0,bytes)==cudaSuccess){
+        auto pair=[&](){
+            return cufftExecR2C(f,real,freq)==CUFFT_SUCCESS &&
+                   cufftExecC2R(r,freq,real)==CUFFT_SUCCESS;
+        };
+        // Warm up JIT kernels and exclude plan construction from steady state.
+        if(pair() && cudaDeviceSynchronize()==cudaSuccess){
+            using clock=std::chrono::steady_clock;
+            auto start=clock::now();
+            if(pair() && pair() && pair() && cudaDeviceSynchronize()==cudaSuccess)
+                ms=std::chrono::duration<double,std::milli>(clock::now()-start).count()/3;
+        }
+    }
+    if(freq) cudaFree(freq);
+    if(real) cudaFree(real);
+    if(r) cufftDestroy(r);
+    if(f) cufftDestroy(f);
+    if(!ms) (void)cudaGetLastError();
+    return ms;
+}
+
+void gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
+                     int64_t m,int64_t n,int64_t p,int64_t *a,int64_t *b,int64_t *c,FILE *log)
+{
+    if(*a<1 || *b<1 || *c<1 || *a>INT_MAX / *b / *c) return;
+    int device;
+    CUDA(cudaGetDevice(&device));
+    grid input{int(m),int(n),int(p)},base{int(*a),int(*b),int(*c)};
+    if(!*cache) *cache=new dw_fft_choices{};
+    auto use=[&](grid d,const char *reason,size_t bytes){
+        *a=d.x; *b=d.y; *c=d.z;
+        fprintf(log,"CUDA FFT %s: %dx%dx%d -> %dx%dx%d (%zu MiB estimated peak)\n",
+                reason,base.x,base.y,base.z,d.x,d.y,d.z,(bytes+1048575)>>20);
+    };
+    auto budget=[](){size_t free=gpu_free_bytes(); return free-free*15/100;};
+    for(auto &e:(*cache)->entries){
+        if(e.device!=device || !(e.input==input) || !(e.base==base)) continue;
+        auto old=*slot;
+        if(old && old->device==device && old->tile &&
+           grid{old->a,old->b,old->c}==e.pick &&
+           grid{old->tile->m,old->tile->n,old->tile->p}==input){
+            use(e.pick,"cache hit",e.bytes);
+            return;
+        }
+        gpu_release_plans(slot);
+        if(e.bytes<=budget()){ use(e.pick,"cache hit",e.bytes); return; }
+        e={}; // Re-tune when the cached choice no longer fits.
+    }
+    gpu_release_plans(slot);
+    const size_t limit=budget();
+    auto smooth=[&](int factor,int align){
+        return grid{smooth_length(base.x,factor,align),smooth_length(base.y,factor,align),
+                    smooth_length(base.z,7,1)};
+    };
+    grid candidates[]={base,smooth(7,1),smooth(7,4),smooth(5,4),smooth(3,4)};
+    grid pick=base;
+    size_t peak=0;
+    double best=0;
+    for(int i=0;i<5;i++){
+        grid d=candidates[i];
+        bool duplicate=false;
+        for(int j=0;j<i;j++) if(d==candidates[j]) duplicate=true;
+        if(duplicate || d.volume()>base.volume()*120/100) continue;
+        size_t bytes=gpu_required(m,n,p,d.x,d.y,d.z,1,limit);
+        if(bytes>limit){
+            fprintf(log,"CUDA FFT rejected: %dx%dx%d (budget or plan)\n",d.x,d.y,d.z);
+            continue;
+        }
+        double ms=pair_ms(d);
+        fprintf(log,"CUDA FFT trial: %dx%dx%d %.4f ms/pair\n",d.x,d.y,d.z,ms);
+        if(!i && !ms) break;
+        if(ms>0 && (!best || ms<best)){
+            best=ms; pick=d; peak=bytes;
+        }
+    }
+    if(!best){ fprintf(log,"CUDA FFT: retaining original layout\n"); return; }
+    (*cache)->entries[(*cache)->next++%16]={device,input,base,pick,peak};
+    use(pick,"selected",peak);
+}
+
 static void prepare_weights(dw_gpu &g);
 
 dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,

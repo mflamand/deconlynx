@@ -470,6 +470,7 @@ void dw_opts_free(dw_opts ** sp)
     dw_opts * s = sp[0];
 #ifdef DW_CUDA
     gpu_release_plans(&s->cuda_plans);
+    gpu_free_choices(&s->cuda_choices);
 #endif
     free(s->imFile);
     free(s->psfFile);
@@ -1009,6 +1010,7 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
     struct option longopts[] = {
 #ifdef DW_CUDA
         { "cuda-latest",no_argument, NULL, 1001 },
+        { "cuda-fft-auto",no_argument, NULL, 1002 },
 #endif
         { "no-inplace",no_argument,       NULL, '1' },
         { "ompthreads",required_argument, NULL, '2' },
@@ -1074,6 +1076,9 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
         switch(ch) {
         case 1001:
             s->cuda_latest=1;
+            break;
+        case 1002:
+            s->cuda_fft_auto=1;
             break;
         case '1':
             s->fft_inplace = 0;
@@ -1679,6 +1684,7 @@ void dw_usage(__attribute__((unused)) const int argc, char ** argv, const dw_opt
            "Run unit tests\n");
 #ifdef DW_CUDA
     printf("  --cuda-latest\n\tSave the latest update with shbcuda or --gpu, including fallback.\n");
+    printf("  --cuda-fft-auto\n\tTime nearby CUDA FFT grids (bq 1/2); extra padding can change results.\n");
 #endif
     printf("  --tilesize N\n\t"
 #ifdef DW_CUDA

@@ -135,6 +135,8 @@ struct _dw_opts{
     int tiling_maxSize;
     int tiling_padding;
     int cuda_latest;
+    int cuda_fft_auto;
+    struct dw_fft_choices *cuda_choices; /* Timing results only, no GPU allocations. */
     int auto_gpu; /* Runtime choice; also preserve latest-update semantics on fallback. */
     struct dw_gpu_plans *cuda_plans; /* Owned by this run, shared by serial tiles. */
     int overwrite; /* overwrite output if exist */

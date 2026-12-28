@@ -8,6 +8,10 @@ extern "C" {
 typedef struct dw_gpu dw_gpu;
 int gpu_probe(void);
 typedef struct dw_gpu_plans dw_gpu_plans;
+typedef struct dw_fft_choices dw_fft_choices;
+void gpu_free_choices(dw_fft_choices **);
+void gpu_choose_grid(dw_fft_choices **,dw_gpu_plans **,int64_t,int64_t,int64_t,
+                     int64_t *,int64_t *,int64_t *,FILE *);
 void gpu_release_plans(dw_gpu_plans **);
 typedef struct {
     const float *data;
