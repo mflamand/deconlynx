@@ -13,6 +13,10 @@ call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
 set "DEP=%DW_TOOLS%\vcpkg_installed\x64-windows"
 set "LLVM=%DW_TOOLS%\llvm"
 set "PATH=%LLVM%\bin;%CUDA_PATH%\bin\x64;%CUDA_PATH%\bin;%PATH%"
+rem Static cudart and delayed imports let CPU/OpenCL run without NVIDIA DLLs.
+for %%d in ("%CUDA_PATH%\bin\x64\cufft64_*.dll" "%CUDA_PATH%\bin\cufft64_*.dll") do if exist "%%~fd" set "FFT_DLL=%%~fd"
+if not defined FFT_DLL exit /b 1
+for %%d in ("%FFT_DLL%") do set "FFT_NAME=%%~nxd"
 if not exist obj mkdir obj
 if not exist bin mkdir bin
 if /i "%1"=="link" goto link
@@ -22,8 +26,12 @@ if /i "%1"=="cuda" exit /b 0
 :ccode
 rem clang-cl supports GNU C features while retaining the MSVC ABI for nvcc.
 set "FLAGS=/nologo /O2 /MD /DNDEBUG /DWINDOWS /DDW_CUDA /D_DEFAULT_SOURCE /D_CRT_SECURE_NO_WARNINGS /clang:-std=gnu17 /clang:-fopenmp /clang:-Wno-deprecated-declarations /clang:-Wno-unknown-pragmas"
-set "INCLUDE=%DEP%\include;%SRC%\kdtree\include;%SRC%\trafo\src;%INCLUDE%"
+set "FLAGS=%FLAGS% /DOPENCL /DVKFFT_BACKEND=3"
+set "INCLUDE=%CUDA_PATH%\include;%SRC%\VkFFT\vkFFT;%DEP%\include;%SRC%\kdtree\include;%SRC%\trafo\src;%INCLUDE%"
 pushd obj
+for %%f in (cl_util method_shb_cl method_shb_cl2) do (
+  clang-cl %FLAGS% /c "%SRC%\%%f.c" /Fo%%f.obj || exit /b 1
+)
 for %%f in (deconwolf_cli dw dw_background dw_dots dw_imshift dw_maxproj dw_psf dw_psf_sted dw_tiff_merge dw_png dw_util dw_nuclei dw_align_dots fim fim_tiff ftab method_identity method_rl method_shb tiling fft gmlfit sparse_preprocess sparse_preprocess_cli quickselect npio qalign) do (
   clang-cl %FLAGS% /c "%SRC%\%%f.c" /Fo%%f.obj || exit /b 1
 )
@@ -40,7 +48,8 @@ popd
 setlocal EnableDelayedExpansion
 set "OBJS="
 for /f %%i in ('dir /b obj\*.obj ^| findstr /v /b /c:"tr_" /c:"kd_"') do set "OBJS=!OBJS! obj\%%i"
-link /NOLOGO /OPT:REF /OUT:bin\dw-cuda.exe !OBJS! obj\kd.lib obj\tr.lib /LIBPATH:"%DEP%\lib" /LIBPATH:"%CUDA_PATH%\lib\x64" /LIBPATH:"%LLVM%\lib" cudart.lib cufft.lib libomp.lib fftw3f.lib fftw3.lib gsl.lib gslcblas.lib getopt.lib tiff.lib libpng16.lib z.lib || exit /b 1
+link /NOLOGO /OPT:REF /OUT:bin\dw-cuda.exe !OBJS! obj\kd.lib obj\tr.lib /LIBPATH:"%DEP%\lib" /LIBPATH:"%CUDA_PATH%\lib\x64" /LIBPATH:"%LLVM%\lib" cudart_static.lib cufft.lib OpenCL.lib delayimp.lib /DELAYLOAD:%FFT_NAME% /DELAYLOAD:OpenCL.dll libomp.lib fftw3f.lib fftw3.lib gsl.lib gslcblas.lib getopt.lib tiff.lib libpng16.lib z.lib || exit /b 1
+copy /y "%FFT_DLL%" bin\ >nul || exit /b 1
 copy /y "%DEP%\bin\*.dll" bin\ >nul
 copy /y "%LLVM%\bin\libomp.dll" bin\ >nul
 bin\dw-cuda.exe --version

@@ -349,7 +349,14 @@ set(dw_bw_SOURCES
     find_package(CUDAToolkit REQUIRED)
     add_library(dw_cuda STATIC src/shb_cuda.cu)
     set_target_properties(dw_cuda PROPERTIES CUDA_STANDARD 17 INTERPROCEDURAL_OPTIMIZATION FALSE)
-    target_link_libraries(dw_cuda PRIVATE CUDA::cufft CUDA::cudart ${CMAKE_DL_LIBS})
+    # On Linux, prefer static CUDA libraries so CPU/OpenCL can start even
+    # when the machine has no toolkit or driver. The driver is probed later.
+    if(UNIX AND TARGET CUDA::cufft_static AND TARGET CUDA::cudart_static)
+      set_target_properties(dw dw_cuda PROPERTIES CUDA_RUNTIME_LIBRARY Static)
+      target_link_libraries(dw_cuda PRIVATE CUDA::cufft_static CUDA::cudart_static ${CMAKE_DL_LIBS})
+    else()
+      target_link_libraries(dw_cuda PRIVATE CUDA::cufft CUDA::cudart ${CMAKE_DL_LIBS})
+    endif()
     target_link_libraries(dw PRIVATE dw_cuda)
     target_compile_definitions(dw PRIVATE DW_CUDA)
   endif()

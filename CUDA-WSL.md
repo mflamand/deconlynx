@@ -10,16 +10,32 @@ and the CUDA toolkit with cuFFT. Verify GPU visibility with nvidia-smi.
 Architecture 86 is for this RTX 3080. Adjust it for other GPUs.
 
 ```bash
-cmake -S . -B ~/dw-build-cuda -DENABLE_GPU=OFF -DENABLE_CUDA=ON \
+cmake -S . -B ~/dw-build-cuda -DENABLE_GPU=ON -DENABLE_CUDA=ON \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build ~/dw-build-cuda -j8 --target dw
 bash util/check_cuda.sh ~/dw-build-cuda/dw
 ~/dw-build-cuda/dw --method shbcuda --iter 20 --float --out result.tif image.tif psf.tif
 ```
 
-ENABLE_GPU controls OpenCL. Prefer explicit --method shbcuda over --gpu, which
-prefers OpenCL if both are built. Use --method shb for CPU. To select an NVIDIA
-device, set CUDA_VISIBLE_DEVICES before starting dw.
+## Runtime selection
+
+Run `dw --gpu --iter 20 --float --out result.tif image.tif psf.tif` to try
+CUDA first, then an OpenCL GPU, then CPU SHB. Without --gpu the default
+remains CPU. The selected method appears in the output log. Selection happens
+before processing, not after an allocation or kernel error during a run.
+
+- ENABLE_GPU enables OpenCL discovery at build time. ENABLE_CUDA requires
+  the CUDA toolkit. Set ENABLE_CUDA=OFF for an OpenCL/CPU-only build.
+  Linux builds prefer static CUDA libraries when available; any dynamically
+  linked libraries, including the OpenCL loader when linked, must be installed.
+- Explicit --method shbcuda, shbcl2, shbcl or shb overrides --gpu in either
+  order. An unavailable explicit GPU method fails rather than silently changing.
+- --gpu --cldevice N skips CUDA and tries OpenCL device N (zero-based across
+  platforms), falling back to CPU. CUDA_VISIBLE_DEVICES controls CUDA visibility.
+- Set DW_DISABLE_CUDA=1 or DW_DISABLE_OPENCL=1 to skip that automatic probe.
+  Unset these variables for normal operation. Explicit methods ignore them.
+- In CUDA-enabled builds, --gpu --cuda-latest saves update N on all three
+  paths. Without this flag, SHB retains its historical previous-update output.
 
 ## Native Windows build
 
@@ -39,7 +55,9 @@ $env:Path = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:Path"
 ```
 
 The script defaults to the sibling native-win tools directory if DW_TOOLS
-is unset. The WSL test script below requires a Linux build, not the Windows executable.
+is unset. It links the CUDA runtime statically, copies cuFFT beside the executable
+and delays loading cuFFT and OpenCL until needed. Without cuFFT, --gpu can
+still use OpenCL or CPU. The WSL test script requires a Linux build.
 
 ## Numerical check
 

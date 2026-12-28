@@ -1,4 +1,7 @@
 #include "cl_util.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "clext.h"
 
@@ -1257,6 +1260,71 @@ void cl_crash_fun (
     return;
 }
 
+// Automatic selection must tolerate an empty ICD, CPU-only platforms and
+// devices whose drivers enumerate successfully but cannot create a queue.
+static int usable_device(cl_device_id dev, int gpu_only)
+{
+    cl_device_type type=0;
+    cl_bool available=0, compiler=0;
+    if(clGetDeviceInfo(dev,CL_DEVICE_TYPE,sizeof(type),&type,NULL)!=CL_SUCCESS ||
+       (gpu_only && !(type & CL_DEVICE_TYPE_GPU)) ||
+       clGetDeviceInfo(dev,CL_DEVICE_AVAILABLE,sizeof(available),&available,NULL)!=CL_SUCCESS ||
+       clGetDeviceInfo(dev,CL_DEVICE_COMPILER_AVAILABLE,sizeof(compiler),&compiler,NULL)!=CL_SUCCESS ||
+       !available || !compiler) return 0;
+    cl_int err;
+    cl_context ctx=clCreateContext(NULL,1,&dev,NULL,NULL,&err);
+    if(!ctx) return 0;
+    cl_command_queue queue=clCreateCommandQueue(ctx,dev,0,&err);
+    int ok=queue && err==CL_SUCCESS;
+    if(queue) clReleaseCommandQueue(queue);
+    clReleaseContext(ctx);
+    return ok;
+}
+
+// Number all devices in platform order, preserving the old first-platform
+// indices. Resolve the same index for the probe and for each tile.
+static int find_device(int requested,int gpu_only,clu_env_t *env)
+{
+#ifdef _WIN32
+    if(!GetModuleHandleA("OpenCL.dll") &&
+       !LoadLibraryExA("OpenCL.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32)) return -1;
+#endif
+    cl_uint np=0;
+    if(clGetPlatformIDs(0,NULL,&np)!=CL_SUCCESS || !np) return -1;
+    cl_platform_id *platforms=calloc(np,sizeof(*platforms));
+    if(!platforms) return -1;
+    int found=-1,index=0;
+    if(clGetPlatformIDs(np,platforms,NULL)==CL_SUCCESS)
+    for(cl_uint p=0;p<np && found<0;p++){
+        cl_uint nd=0;
+        if(clGetDeviceIDs(platforms[p],CL_DEVICE_TYPE_ALL,0,NULL,&nd)!=CL_SUCCESS || !nd)
+            continue;
+        cl_device_id *devices=calloc(nd,sizeof(*devices));
+        if(!devices) break;
+        if(clGetDeviceIDs(platforms[p],CL_DEVICE_TYPE_ALL,nd,devices,NULL)==CL_SUCCESS){
+            for(cl_uint d=0;d<nd;d++){
+                if(requested>=0 && requested!=index+(int)d) continue;
+                if(!env && !usable_device(devices[d],gpu_only)) continue;
+                found=index+(int)d;
+                if(env){
+                    env->device_id=devices[d];
+                    env->platform_id=platforms[p];
+                }
+                break;
+            }
+        }
+        index+=(int)nd;
+        free(devices);
+    }
+    free(platforms);
+    return found;
+}
+
+int clu_probe(int requested,int gpu_only)
+{
+    return find_device(requested,gpu_only,NULL);
+}
+
 clu_env_t * clu_new(int verbose, int cl_device)
 {
 
@@ -1284,58 +1352,11 @@ clu_env_t * clu_new(int verbose, int cl_device)
 
 
 
-    cl_uint ret_num_devices;
-    cl_uint ret_num_platforms;
-
-    check_CL( clGetPlatformIDs(1, &env->platform_id, &ret_num_platforms) );
-
-    if(env->verbose > 1)
-    {
-        printf("Found %d CL platforms\n", ret_num_platforms);
+    if(cl_device<0 || find_device(cl_device,0,env)<0){
+        fprintf(stderr,"OpenCL device %d unavailable\n",cl_device);
+        exit(EXIT_FAILURE);
     }
-    if(ret_num_platforms < 1)
-    {
-        fprintf(stderr, "Unable to find a CL platform\n");
-        return NULL;
-    }
-
-    /* Get the number of devices */
-    check_CL( clGetDeviceIDs(env->platform_id,
-                             CL_DEVICE_TYPE_ALL,
-                             0,
-                             NULL,
-                             &ret_num_devices));
-    if(ret_num_devices < 1)
-    {
-        fprintf(stderr, "Could not find any OpenCL devices\n");
-        return NULL;
-    }
-    cl_device_id * devices = malloc(ret_num_devices*sizeof(cl_device_id));
-    /* Get the devices */
-    check_CL( clGetDeviceIDs(env->platform_id,
-                             CL_DEVICE_TYPE_ALL,
-                             ret_num_devices,
-                             devices,
-                             NULL));
-
-
-    if(env->verbose > 1)
-    {
-        printf("Found %d CL devices\n", ret_num_devices);
-        printf("Will use device %d (first = 0)\n", cl_device);
-    }
-    fflush(stdout);
-
-    env->device_id = devices[cl_device];
-
-    if(env->verbose > 1)
-    {
-        for(cl_uint kk = 0; kk<ret_num_devices; kk++)
-	{
-            printf("CL device #%d\n", kk);
-            clu_print_device_info(stdout, devices[kk]);
-	}
-    }
+    if(env->verbose>1) clu_print_device_info(stdout,env->device_id);
 
     cl_int ret = CL_SUCCESS;
     env->context = clCreateContext( NULL,
@@ -1370,7 +1391,6 @@ clu_env_t * clu_new(int verbose, int cl_device)
     }
 
     env->prefer_inplace = 1;
-    free(devices);
     return env;
 }
 

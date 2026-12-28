@@ -443,8 +443,10 @@ float * deconvolve_shb(float * restrict im,
     }
 #endif
 
+    // CUDA already read the requested result into xp. For CPU fallback,
+    // x is the latest update, so skip the historical swap when requested.
+    if(s->method==DW_METHOD_SHBCUDA || !s->auto_gpu || !s->cuda_latest)
     {
-        /* Swap back so that x is the final iteration */
         float * t = x;
         x = xp;
         xp = t;

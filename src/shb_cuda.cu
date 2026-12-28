@@ -7,6 +7,11 @@
 #include <utility>
 #include <cstring>
 #include <chrono>
+#ifdef _WIN32
+#include <windows.h>
+#define DW_STR_IMPL(x) #x
+#define DW_STR(x) DW_STR_IMPL(x)
+#endif
 #if defined(__linux__) && __has_include(<nvml.h>)
 #include <dlfcn.h>
 #include <nvml.h>
@@ -220,6 +225,35 @@ __global__ void extrapolate(dw_gpu g,double alpha,float bg)
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<g.total)
         g.prev[i]=fmaxf(bg,float(g.x[i]+alpha*(g.x[i]-g.prev[i])));
+}
+
+// Probe without CUDA()/FFT(): unavailable drivers, unsupported kernel images
+// and missing cuFFT must not terminate automatic selection.
+int gpu_probe(void)
+{
+    int count=0;
+    if(cudaGetDeviceCount(&count)!=cudaSuccess || count<1) return 0;
+#ifdef _WIN32
+    // The native build delay-loads cuFFT. Keep the module resident for the
+    // process lifetime, just like the import library would on first use.
+    static HMODULE lib=LoadLibraryExA("cufft64_" DW_STR(CUFFT_VER_MAJOR) ".dll",
+                                      nullptr,LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if(!lib) return 0;
+#endif
+    int original=0;
+    cudaGetDevice(&original);
+    for(int i=0;i<count;i++){
+        cudaGetLastError();
+        cudaFuncAttributes attrs;
+        if(cudaSetDevice(i)!=cudaSuccess ||
+           cudaFuncGetAttributes(&attrs,extrapolate)!=cudaSuccess) continue;
+        cufftHandle plan;
+        if(cufftPlan3d(&plan,8,8,8,CUFFT_R2C)!=CUFFT_SUCCESS) continue;
+        if(cufftDestroy(plan)==CUFFT_SUCCESS) return 1;
+    }
+    cudaSetDevice(original);
+    cudaGetLastError();
+    return 0;
 }
 
 __global__ void multiply(dw_gpu g,bool adjoint)

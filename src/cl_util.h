@@ -131,6 +131,7 @@ typedef struct{
  * See also clu_destroy
  */
 clu_env_t * clu_new(int verbose, int cl_device);
+int clu_probe(int requested, int gpu_only);
 
 /* Prepare to do FFTs of real arrays of size wM x wN x wP
  * the size M x N x P is the size of the original image

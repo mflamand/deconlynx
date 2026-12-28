@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 unset DW_DISABLE_PSF_CACHE DW_DISABLE_TILE_CACHE DW_DISABLE_WEIGHT_CACHE
+unset DW_DISABLE_CUDA DW_DISABLE_OPENCL
 gpu=$(realpath "$1")
 cpu=$(realpath "${2:-$1}")
 tmp=$(mktemp -d)
@@ -18,6 +19,17 @@ done
 # Upstream returns the preceding update; compare like with like.
 "$gpu" --method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 --out latest.tif image.tif psf.tif
 ./check cpu2.tif latest.tif
+# Eleven latest updates must match twelve historical passes on every route.
+auto=(--gpu --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 image.tif psf.tif)
+"$gpu" --out auto.tif "${auto[@]}"
+grep -q '^method: .*CUDA' auto.tif.log.txt
+./check cpu2.tif auto.tif
+DW_DISABLE_CUDA=1 "$gpu" --out secondary.tif "${auto[@]}"
+grep -Eq '^method: Scaled Heavy Ball (\(SHB\)|\+ OpenCL)' secondary.tif.log.txt
+./check cpu2.tif secondary.tif
+DW_DISABLE_CUDA=1 DW_DISABLE_OPENCL=1 "$gpu" --out fallback.tif "${auto[@]}"
+grep -Fq 'method: Scaled Heavy Ball (SHB)' fallback.tif.log.txt
+./check cpu2.tif fallback.tif
 "$gpu" --method shbcuda --tilesize 0 --iter 12 --float --threads 2 --verbose 0 --bq 2 --out full.tif image.tif psf.tif
 ./check gpu2.tif full.tif
 # Odd width forces different padded shapes. Compare matching tiled CPU/GPU runs.

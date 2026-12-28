@@ -6,6 +6,7 @@
 extern "C" {
 #endif
 typedef struct dw_gpu dw_gpu;
+int gpu_probe(void);
 typedef struct dw_gpu_plans dw_gpu_plans;
 void gpu_release_plans(dw_gpu_plans **);
 typedef struct {

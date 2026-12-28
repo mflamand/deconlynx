@@ -972,19 +972,32 @@ dw_init_status dw_opts_validate_and_init(dw_opts * s)
 
 int dw_opts_enable_gpu(dw_opts * s)
 {
-#ifdef OPENCL
-    if(s->method == DW_METHOD_SHB)
-    {
-        s->method = DW_METHOD_SHBCL2;
-        s->fun = &deconvolve_shb_cl2;
+    if(s->method != DW_METHOD_SHB) return EXIT_SUCCESS;
+    s->auto_gpu=1;
+    // Resolve the backend before allocating image or FFT buffers. Never
+    // restart an in-progress reconstruction after a processing error.
+#ifdef DW_CUDA
+    if(!s->cl_device_set && !getenv("DW_DISABLE_CUDA") && gpu_probe()){
+        s->method=DW_METHOD_SHBCUDA;
+        s->fun=&deconvolve_shb;
+        fprintf(stderr,"Auto backend: CUDA (shbcuda)\n");
+        return EXIT_SUCCESS;
     }
-#elif defined(DW_CUDA)
-    if(s->method == DW_METHOD_SHB)
-        s->method = DW_METHOD_SHBCUDA;
-#else
-    printf("WARNING: dw was not compiled with GPU support\n");
-    return EXIT_FAILURE;
 #endif
+#ifdef OPENCL
+    if(!getenv("DW_DISABLE_OPENCL")){
+        int dev=clu_probe(s->cl_device_set ? s->cl_device : -1,1);
+        if(dev>=0){
+            s->cl_device=dev;
+            s->method=DW_METHOD_SHBCL2;
+            s->fun=&deconvolve_shb_cl2;
+            fprintf(stderr,"Auto backend: OpenCL (shbcl2), device %d\n",dev);
+            return EXIT_SUCCESS;
+        }
+    }
+#endif
+    s->fun=&deconvolve_shb;
+    fprintf(stderr,"Auto backend: CPU (shb); no usable GPU selected\n");
     return EXIT_SUCCESS;
 }
 
@@ -1052,6 +1065,7 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
     int known_method = 1;
     int ch;
     int prefix_set = 0;
+    int auto_gpu = 0, explicit_method = 0;
 
     while((ch = getopt_long(argc, argv,
                             "12345679ab:c:f:Gghil:m:n:o:p:q:s:tu:vwx:A:B:C:DFI:L:MOR:S:TPQ:X:Z:",
@@ -1071,7 +1085,16 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
             s->psf_pass = atof(optarg);
             break;
 	case '4':
-            s->cl_device = atoi(optarg);
+            {
+                char *end;
+                long dev=strtol(optarg,&end,10);
+                if(end==optarg || *end || dev<0 || dev>INT32_MAX){
+                    fprintf(stderr,"Invalid OpenCL device index: %s\n",optarg);
+                    exit(EXIT_FAILURE);
+                }
+                s->cl_device=(int)dev;
+                s->cl_device_set=1;
+            }
             break;
         case '5':
             s->start_condition = DW_START_FLAT;
@@ -1109,7 +1132,7 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
             s->showTime = 1;
             break;
         case 'G':
-            dw_opts_enable_gpu(s);
+            auto_gpu=1;
             break;
         case 'j': /* --relerror */
             s->err_rel = atof(optarg);
@@ -1204,6 +1227,7 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
             prefix_set = 1;
             break;
         case 'm':
+            explicit_method=1;
             known_method = 0;
             if(strcmp(optarg, "rl") == 0)
             {
@@ -1305,6 +1329,24 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
         }
     }
 
+    // Parse all options first: an explicit method wins in either argument order.
+    if(auto_gpu && !explicit_method) s->auto_gpu=1;
+    if(s->nIter!=0){
+        if(auto_gpu && !explicit_method) dw_opts_enable_gpu(s);
+#ifdef DW_CUDA
+        if(explicit_method && s->method==DW_METHOD_SHBCUDA && !gpu_probe()){
+            fprintf(stderr,"CUDA unavailable; use --gpu for automatic fallback.\n");
+            exit(EXIT_FAILURE);
+        }
+#endif
+#ifdef OPENCL
+        if(explicit_method && (s->method==DW_METHOD_SHBCL || s->method==DW_METHOD_SHBCL2)
+           && clu_probe(s->cl_device,0)<0){
+            fprintf(stderr,"OpenCL device %d unavailable; use --gpu for automatic fallback.\n",s->cl_device);
+            exit(EXIT_FAILURE);
+        }
+#endif
+    }
     /* Take care of the positional arguments */
     if(optind + 2 != argc)
     {
@@ -1626,9 +1668,9 @@ void dw_usage(__attribute__((unused)) const int argc, char ** argv, const dw_opt
     printf("  --iter N\n\t"
            "Specify the number of iterations to use (default: %d)\n", s->nIter);
     printf("  --gpu\n\t"
-           "Use GPU processing\n");
+           "Try CUDA, then OpenCL GPU, then CPU. Explicit --method overrides --gpu.\n");
     printf("  --cldevice n\n\t"
-           "Use OpenCL device #n\n");
+           "Select OpenCL device #n (zero-based); with --gpu skip CUDA.\n");
     printf("  --threads N\n\t"
            "Specify the number of CPU threads to use\n");
     printf("  --verbose N\n\t"
@@ -1636,7 +1678,7 @@ void dw_usage(__attribute__((unused)) const int argc, char ** argv, const dw_opt
     printf("  --test\n\t"
            "Run unit tests\n");
 #ifdef DW_CUDA
-    printf("  --cuda-latest\n\tSave the latest SHB CUDA update instead of the upstream previous iterate.\n");
+    printf("  --cuda-latest\n\tSave the latest update with shbcuda or --gpu, including fallback.\n");
 #endif
     printf("  --tilesize N\n\t"
 #ifdef DW_CUDA
@@ -2743,11 +2785,11 @@ int dw_run(dw_opts * s)
     dw_gettime(&tstart);
     dcw_init_log(s);
     if(s->cuda_latest){
-        if(s->method!=DW_METHOD_SHBCUDA){
-            fprintf(stderr,"--cuda-latest requires --method shbcuda\n");
+        if(s->method!=DW_METHOD_SHBCUDA && !s->auto_gpu){
+            fprintf(stderr,"--cuda-latest requires --method shbcuda or --gpu\n");
             exit(EXIT_FAILURE);
         }
-        fprintf(s->log,"CUDA output: latest completed update\n");
+        fprintf(s->log,"SHB output: latest completed update\n");
     }
 
     if(s->verbosity > 1)

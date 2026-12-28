@@ -3,7 +3,8 @@ wide-field images.
 
 **Experimental CUDA fork (branch `cuda-wsl`).** See the
 [CUDA build and validation guide](CUDA-WSL.md) for WSL2 and native Windows.
-Use `--method shbcuda` to select this backend. The upstream releases
+Use `--gpu` to try CUDA, then OpenCL, then CPU at runtime, or
+`--method shbcuda` to require CUDA. The upstream releases
 linked below do not include this branch's changes.
 
 To get started, please see the [documentation](https://elgw.github.io/deconwolf/).
