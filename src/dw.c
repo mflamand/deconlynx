@@ -2668,6 +2668,8 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
                        i64 pM,i64 pN,i64 pP)
 {
     const size_t mib=1024*1024,available=gpu_free_bytes();
+    // A free-memory query is not a reservation. Leave headroom for driver
+    // allocations and other applications between planning and execution.
     size_t budget=available-available*15/100;
     int bq=s->borderQuality;
     fprintf(s->log,"CUDA free %zu MiB, budget %zu MiB (15%% reserved)\n",
@@ -2789,6 +2791,8 @@ int dw_run(dw_opts * s)
     float *psf=NULL;
     int tiling = 0;
 #ifdef DW_CUDA
+    // A negative limit means automatic; zero explicitly requests an untiled job.
+    // A zero-iteration copy needs no GPU and must work without a CUDA context.
     const int automatic=s->method==DW_METHOD_SHBCUDA && s->tiling_maxSize<0 && s->nIter!=0;
     int original_limit=s->tiling_maxSize;
     if(automatic && s->zcrop<=0 && s->auto_zcrop<=0){

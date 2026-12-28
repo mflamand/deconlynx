@@ -341,6 +341,8 @@ set(dw_bw_SOURCES
     set_property(DIRECTORY PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
   endif()
 
+  # Keep CUDA opt-in: CPU/OpenCL users need neither nvcc nor the CUDA runtime.
+  # The C sources only see the small C ABI; nvcc compiles the kernels separately.
   if(ENABLE_CUDA)
     cmake_minimum_required(VERSION 3.18)
     enable_language(CUDA)

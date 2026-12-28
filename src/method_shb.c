@@ -183,6 +183,8 @@ float * deconvolve_shb(float * restrict im,
     int hit = 0;
 #ifdef DW_CUDA
     dw_psf_key key = {psf,pM,pN,pP};
+    // Compare after normalization and cropping. Equal tile sizes alone do not
+    // guarantee equal optics. Full dumps still need the padded spatial PSF.
     if(s->method == DW_METHOD_SHBCUDA && !s->fulldump && !getenv("DW_DISABLE_PSF_CACHE"))
         hit = gpu_psf_hit(s->cuda_plans,wM,wN,wP,key);
 #endif
@@ -235,6 +237,8 @@ float * deconvolve_shb(float * restrict im,
 
     float * W = NULL;
     /* Sigma in Bertero's paper, introduced for Eq. 17 */
+    // CUDA computes the same thresholded adjoint on device. Building it here
+    // too would duplicate two FFTs and transfer a full padded weight volume.
     if(s->borderQuality > 0 && s->method != DW_METHOD_SHBCUDA)
     {
         fftwf_complex * F_one = initial_guess(ff, M, N, P, wM, wN, wP);
@@ -432,7 +436,8 @@ float * deconvolve_shb(float * restrict im,
 #ifdef DW_CUDA
     if(gpu)
     {
-        /* Match the upstream final swap: return the previous iterate. */
+        /* Upstream saves the previous iterate. Only --cuda-latest selects
+           the just-completed update; the CPU comparison must use N+1. */
         gpu_read(gpu,xp,!s->cuda_latest);
         /* The run owns this workspace until a shape change or final cleanup. */
     }

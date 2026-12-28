@@ -34,6 +34,8 @@ static void generate(const char *path,int w,int h,int d,int psf)
 int main(int argc,char **argv)
 {
     if(argc==1){
+        // An odd width exercises unequal tile sizes. The asymmetric PSF and
+        // off-center feature make a mistaken adjoint or boundary shift visible.
         generate("image.tif",65,52,13,0);
         generate("psf.tif",11,9,7,1);
         return 0;

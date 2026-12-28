@@ -19,6 +19,8 @@
 #define FFT(call) do { cufftResult r_=(call); if(r_!=CUFFT_SUCCESS){ \
     fprintf(stderr,"%s: cuFFT error %d\n",#call,int(r_)); exit(EXIT_FAILURE); } } while(0)
 
+// One serial workspace, not one allocation set per tile. The PSF and FFT
+// handles are borrowed from dw_gpu_plans and must not be freed by free_tile.
 struct dw_gpu {
     int m,n,p,a,b,c,total,freq;
     float *image,*x,*prev,*work,*weight;
@@ -225,6 +227,8 @@ __global__ void multiply(dw_gpu g,bool adjoint)
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=g.freq) return;
     cufftComplex h=g.psf[i],z=g.spectrum[i];
+    // The adjoint correlates with the PSF: conjugate a local copy so later
+    // forward convolutions and neighboring tiles see the original spectrum.
     if(adjoint) h.y=-h.y;
     g.spectrum[i]=make_float2(z.x*h.x-z.y*h.y,z.x*h.y+z.y*h.x);
 }
@@ -263,6 +267,8 @@ static void prepare_weights(dw_gpu &g)
     CUDA(cudaGetLastError());
 }
 
+// The padded exterior has no observations. Write zero there on every pass
+// so reused scratch memory cannot inject a signal from a previous tile.
 __global__ void ratio(dw_gpu g,bool idiv)
 {
     __shared__ double sum[threads];
@@ -309,6 +315,8 @@ double gpu_step(dw_gpu *g,double alpha,float bg,int positive,int idiv)
     convolve(*g,g->work,true);
     update<<<grid,threads>>>(*g,bg,positive);
     CUDA(cudaGetLastError());
+    // The update was written to prev. Swap pointers instead of copying an
+    // entire 3-D image, leaving both output conventions available to gpu_read.
     std::swap(g->x,g->prev);
     double error;
     CUDA(cudaMemcpy(&error,g->error,sizeof(error),cudaMemcpyDeviceToHost));
