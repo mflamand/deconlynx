@@ -1,0 +1,46 @@
+@echo off
+setlocal
+rem Keep generated objects and executables separate from the tested original.
+set "SRC=%~dp0..\src"
+if not defined DW_TOOLS set "DW_TOOLS=%~dp0..\..\native-win"
+if not defined CUDA_PATH exit /b 1
+if not defined DW_ARCH set "DW_ARCH=sm_86"
+if not exist "%~dp0..\build\native" mkdir "%~dp0..\build\native" || exit /b 1
+cd /d "%~dp0..\build\native" || exit /b 1
+if not defined VSROOT for /f "usebackq tokens=*" %%v in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%v"
+if not defined VSROOT exit /b 1
+call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+set "DEP=%DW_TOOLS%\vcpkg_installed\x64-windows"
+set "LLVM=%DW_TOOLS%\llvm"
+set "PATH=%LLVM%\bin;%CUDA_PATH%\bin\x64;%CUDA_PATH%\bin;%PATH%"
+if not exist obj mkdir obj
+if not exist bin mkdir bin
+if /i "%1"=="link" goto link
+if /i "%1"=="c" goto ccode
+nvcc -std=c++17 -O3 -arch=%DW_ARCH% -Xcompiler=/MD -c "%SRC%\shb_cuda.cu" -o obj\shb_cuda.obj || exit /b 1
+if /i "%1"=="cuda" exit /b 0
+:ccode
+rem clang-cl supports GNU C features while retaining the MSVC ABI for nvcc.
+set "FLAGS=/nologo /O2 /MD /DNDEBUG /DWINDOWS /DDW_CUDA /D_DEFAULT_SOURCE /D_CRT_SECURE_NO_WARNINGS /clang:-std=gnu17 /clang:-fopenmp /clang:-Wno-deprecated-declarations /clang:-Wno-unknown-pragmas"
+set "INCLUDE=%DEP%\include;%SRC%\kdtree\include;%SRC%\trafo\src;%INCLUDE%"
+pushd obj
+for %%f in (deconwolf_cli dw dw_background dw_dots dw_imshift dw_maxproj dw_psf dw_psf_sted dw_tiff_merge dw_png dw_util dw_nuclei dw_align_dots fim fim_tiff ftab method_identity method_rl method_shb tiling fft gmlfit sparse_preprocess sparse_preprocess_cli quickselect npio qalign) do (
+  clang-cl %FLAGS% /c "%SRC%\%%f.c" /Fo%%f.obj || exit /b 1
+)
+for %%f in (kdtree pqheap quickselect) do (
+  clang-cl %FLAGS% /c "%SRC%\kdtree\src\%%f.c" /Fokd_%%f.obj || exit /b 1
+)
+lib /nologo /out:kd.lib kd_*.obj || exit /b 1
+for %%f in (entropy ftab gini sortbox trafo trafo_util qsort) do (
+  clang-cl %FLAGS% /c "%SRC%\trafo\src\%%f.c" /Fotr_%%f.obj || exit /b 1
+)
+lib /nologo /out:tr.lib tr_*.obj || exit /b 1
+popd
+:link
+setlocal EnableDelayedExpansion
+set "OBJS="
+for /f %%i in ('dir /b obj\*.obj ^| findstr /v /b /c:"tr_" /c:"kd_"') do set "OBJS=!OBJS! obj\%%i"
+link /NOLOGO /OPT:REF /OUT:bin\dw-cuda.exe !OBJS! obj\kd.lib obj\tr.lib /LIBPATH:"%DEP%\lib" /LIBPATH:"%CUDA_PATH%\lib\x64" /LIBPATH:"%LLVM%\lib" cudart.lib cufft.lib libomp.lib fftw3f.lib fftw3.lib gsl.lib gslcblas.lib getopt.lib tiff.lib libpng16.lib z.lib || exit /b 1
+copy /y "%DEP%\bin\*.dll" bin\ >nul
+copy /y "%LLVM%\bin\libomp.dll" bin\ >nul
+bin\dw-cuda.exe --version

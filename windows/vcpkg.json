@@ -1,0 +1,10 @@
+{
+  "name":"deconwolf-native",
+  "version-string":"0.4.7",
+  "builtin-baseline":"6ade29bbd5a4c7e99439ec52adbc63c073953a57",
+  "dependencies":[
+    "getopt","gsl","libpng",
+    {"name":"tiff","default-features":false,"features":["zip","jpeg"]},
+    {"name":"fftw3","features":["threads"]}
+  ]
+}
