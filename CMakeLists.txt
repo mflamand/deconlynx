@@ -347,7 +347,7 @@ set(dw_bw_SOURCES
     find_package(CUDAToolkit REQUIRED)
     add_library(dw_cuda STATIC src/shb_cuda.cu)
     set_target_properties(dw_cuda PROPERTIES CUDA_STANDARD 17 INTERPROCEDURAL_OPTIMIZATION FALSE)
-    target_link_libraries(dw_cuda PRIVATE CUDA::cufft CUDA::cudart)
+    target_link_libraries(dw_cuda PRIVATE CUDA::cufft CUDA::cudart ${CMAKE_DL_LIBS})
     target_link_libraries(dw PRIVATE dw_cuda)
     target_compile_definitions(dw PRIVATE DW_CUDA)
   endif()

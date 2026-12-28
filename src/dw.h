@@ -134,6 +134,7 @@ struct _dw_opts{
 
     int tiling_maxSize;
     int tiling_padding;
+    int cuda_latest;
     int overwrite; /* overwrite output if exist */
 
     int nIter_auto; /* Automatic stopping? */

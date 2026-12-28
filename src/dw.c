@@ -42,6 +42,9 @@
 #include "fim_tiff.h"
 #include "fft.h"
 #include "tiling.h"
+#ifdef DW_CUDA
+#include "shb_cuda.h"
+#endif
 #include "sparse_preprocess_cli.h"
 
 typedef int64_t i64;
@@ -373,6 +376,7 @@ dw_opts * dw_opts_new(void)
     s->overwrite = 0;
     s->tiling_maxSize = -1;
     s->tiling_padding = 20;
+    s->cuda_latest = 0;
     s->method = DW_METHOD_SHB;
     s->fun = deconvolve_shb;
     s->iterdump = 0;
@@ -567,7 +571,12 @@ void dw_opts_fprint(FILE *f, dw_opts * s)
         fprintf(f, "tiling, maxSize: %d\n", s->tiling_maxSize);
         fprintf(f, "tiling, padding: %d\n", s->tiling_padding);
     } else {
-        fprintf(f, "tiling: OFF\n");
+#ifdef DW_CUDA
+        if(s->method == DW_METHOD_SHBCUDA && s->tiling_maxSize < 0)
+            fprintf(f, "tiling: automatic CUDA memory check\n");
+        else
+#endif
+            fprintf(f, "tiling: OFF\n");
     }
     fprintf(f, "XY crop factor: %f\n", s->xycropfactor);
     fprintf(f, "Offset: %f\n", s->offset);
@@ -982,6 +991,9 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
     getCmdLine(argc, argv, s);
 
     struct option longopts[] = {
+#ifdef DW_CUDA
+        { "cuda-latest",no_argument, NULL, 1001 },
+#endif
         { "no-inplace",no_argument,       NULL, '1' },
         { "ompthreads",required_argument, NULL, '2' },
         { "psf-pass",  required_argument, NULL, '3' },
@@ -1043,6 +1055,9 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
                             longopts, NULL)) != -1)
     {
         switch(ch) {
+        case 1001:
+            s->cuda_latest=1;
+            break;
         case '1':
             s->fft_inplace = 0;
             break;
@@ -1617,7 +1632,13 @@ void dw_usage(__attribute__((unused)) const int argc, char ** argv, const dw_opt
            "Set verbosity level (default: %d)\n", s->verbosity);
     printf("  --test\n\t"
            "Run unit tests\n");
+#ifdef DW_CUDA
+    printf("  --cuda-latest\n\tSave the latest SHB CUDA update instead of the upstream previous iterate.\n");
+#endif
     printf("  --tilesize N\n\t"
+#ifdef DW_CUDA
+           "CUDA default: automatic VRAM sizing. Use 0 to force full volume.\n\t"
+#endif
            "Enables tiling mode and sets the largest tile size\n\t"
            "to N voxels in x and y.\n");
     printf("  --tilepad N\n\t"
@@ -2586,11 +2607,145 @@ static float * acquire_psf(dw_opts *s, i64 * pM, i64 * pN, i64 *pP)
     return psf;
 }
 
+static float *prepare_psf(dw_opts *s,i64 M,i64 N,i64 P,i64 *pm,i64 *pn,i64 *pp)
+{
+    int64_t pM = 0, pN = 0, pP = 0;
+    float * psf = NULL;
+
+    if(s->verbosity > 0)
+    {
+        printf("Reading %s\n", s->psfFile);
+    }
+
+    psf = acquire_psf(s, &pM, &pN, &pP);
+    if(!psf) exit(EXIT_FAILURE);
+
+    if(s->verbosity > 4)
+    {
+        if(pM > 9)
+        {
+            printf("image data: ");
+            for(size_t kk = 0; kk<10; kk++)
+            {
+                printf("%f ", psf[kk]);
+            }
+            printf("\n");
+        }
+    }
+
+    if(fim_maxAtOrigo(psf, pM, pN, pP) == 0)
+    {
+        /* It might still be centered between pixels */
+        if(s->verbosity > 0)
+        {
+            dw_print_warning(stdout);
+            printf("The PSF is not centered!\n");
+        }
+        fprintf(s->log, " ! The PSF is not centered\n");
+    }
+
+    // Possibly the PSF will be cropped even more per tile later on
+
+    fim_normalize_sum1(psf, pM, pN, pP);
+    if(1)
+    {
+        psf = psf_autocrop(psf, &pM, &pN, &pP,
+                           M, N, P, s);
+    }
+    *pm=pM; *pn=pN; *pp=pP;
+    return psf;
+}
+
+#ifdef DW_CUDA
+static i64 expanded_dim(i64 m,i64 k,int bq)
+{
+    if(bq==0) return m>k ? m : k;
+    return m+(bq==1 ? (k+1)/2 : k-1);
+}
+
+static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
+                       i64 pM,i64 pN,i64 pP)
+{
+    const size_t mib=1024*1024,available=gpu_free_bytes();
+    size_t budget=available-available*15/100;
+    int bq=s->borderQuality;
+    fprintf(s->log,"CUDA free %zu MiB, budget %zu MiB (15%% reserved)\n",
+            available/mib,budget/mib);
+    if(s->tiling_padding<0 || M>INT32_MAX || N>INT32_MAX){
+        fprintf(stderr,"CUDA: invalid padding or image size\n");
+        exit(EXIT_FAILURE);
+    }
+    // Enumerate candidate divisions of the long axis. Check actual edge and
+    // interior dimensions, since smaller FFTs can require more workspace.
+    const i64 longest=M>N ? M : N;
+    for(i64 parts=1;parts<=longest;parts++){
+        i64 side=(longest+parts-1)/parts;
+        if(parts>1 && (side<32 || side<=s->tiling_padding)) break;
+        if(parts>1 && (s->flatfieldFile || s->psigma>0 || s->refFile ||
+           s->iterdump || s->fulldump || s->input_image || !s->imFile ||
+           !s->outFile || s->write_result_to_buffer || s->lookahead>0 ||
+           s->zcrop>0 || s->auto_zcrop>0)){
+            fprintf(stderr,"CUDA: whole volume exceeds budget and requested options require untiled processing.\n");
+            exit(EXIT_FAILURE);
+        }
+        if(((M+side-1)/side)*((N+side-1)/side)>65536) break;
+        tiling *layout=tiling_create(M,N,P,side,s->tiling_padding);
+        size_t peak=0;
+        i64 shapes[32][2];
+        int count=0;
+        for(int t=0;t<layout->nTiles;t++){
+            i64 m=layout->tiles[t]->xsize[0], n=layout->tiles[t]->xsize[1];
+            int seen=0;
+            for(int j=0;j<count;j++)
+                if(shapes[j][0]==m && shapes[j][1]==n) seen=1;
+            if(seen) continue;
+            if(count<32){ shapes[count][0]=m; shapes[count++][1]=n; }
+            i64 u=pM,v=pN,w=pP;
+            if(parts>1){
+                dw_opts quiet=*s;
+                quiet.verbosity=0;
+                float *copy=fim_copy(psf,u*v*w);
+                fim_normalize_sum1(copy,u,v,w);
+                copy=psf_autocrop(copy,&u,&v,&w,m,n,P,&quiet);
+                fim_free(copy);
+            }
+            size_t need=gpu_required(m,n,P,expanded_dim(m,u,bq),expanded_dim(n,v,bq),
+                                     expanded_dim(P,w,bq),bq>0,budget);
+            if(need>peak) peak=need;
+            if(peak>budget) break;
+        }
+        int tiles=layout->nTiles;
+        tiling_free(layout);
+        free(layout);
+        if(peak<=budget){
+            char msg[256];
+            snprintf(msg,sizeof msg,"CUDA auto: %zu MiB free, %zu MiB budget, %zu MiB estimated peak; %d tile(s), max side %d, padding %d\n",
+                     available/mib,budget/mib,(peak+mib-1)/mib,tiles,(int)side,
+                     tiles==1 ? 0 : s->tiling_padding);
+            fprintf(s->log,"%s",msg);
+            if(s->verbosity>0) fprintf(stderr,"%s",msg);
+            fflush(s->log);
+            return tiles==1 ? 0 : (int)side;
+        }
+        fprintf(s->log,"CUDA rejected %d tile(s): over budget or unsupported FFT\n",tiles);
+    }
+    fprintf(stderr,"CUDA: no safe XY layout found with %zu MiB free. Free GPU memory or use --method shb.\n",available/mib);
+    exit(EXIT_FAILURE);
+}
+#endif
+
 int dw_run(dw_opts * s)
 {
     struct timespec tstart, tend;
     dw_gettime(&tstart);
     dcw_init_log(s);
+    if(s->cuda_latest){
+        if(s->method!=DW_METHOD_SHBCUDA){
+            fprintf(stderr,"--cuda-latest requires --method shbcuda\n");
+            exit(EXIT_FAILURE);
+        }
+        fprintf(s->log,"CUDA output: latest completed update\n");
+    }
 
     if(s->verbosity > 1)
     {
@@ -2629,7 +2784,17 @@ int dw_run(dw_opts * s)
     }
 
 
+    i64 pM=0,pN=0,pP=0;
+    float *psf=NULL;
     int tiling = 0;
+#ifdef DW_CUDA
+    const int automatic=s->method==DW_METHOD_SHBCUDA && s->tiling_maxSize<0 && s->nIter!=0;
+    int original_limit=s->tiling_maxSize;
+    if(automatic && s->zcrop<=0 && s->auto_zcrop<=0){
+        psf=prepare_psf(s,M,N,P,&pM,&pN,&pP);
+        s->tiling_maxSize=cuda_layout(s,M,N,P,psf,pM,pN,pP);
+    }
+#endif
     if(s->tiling_maxSize > 0 && (M > s->tiling_maxSize || N > s->tiling_maxSize))
     {
         tiling = 1;
@@ -2785,48 +2950,11 @@ int dw_run(dw_opts * s)
 
     // fim_tiff_write("identity.tif", im, M, N, P);
 
-    int64_t pM = 0, pN = 0, pP = 0;
-    float * psf = NULL;
-
-    if(s->verbosity > 0)
-    {
-        printf("Reading %s\n", s->psfFile);
-    }
-
-    psf = acquire_psf(s, &pM, &pN, &pP);
-
-    if(s->verbosity > 4)
-    {
-        if(M > 9)
-        {
-            printf("image data: ");
-            for(size_t kk = 0; kk<10; kk++)
-            {
-                printf("%f ", psf[kk]);
-            }
-            printf("\n");
-        }
-    }
-
-    if(fim_maxAtOrigo(psf, pM, pN, pP) == 0)
-    {
-        /* It might still be centered between pixels */
-        if(s->verbosity > 0)
-        {
-            dw_print_warning(stdout);
-            printf("The PSF is not centered!\n");
-        }
-        fprintf(s->log, " ! The PSF is not centered\n");
-    }
-
-    // Possibly the PSF will be cropped even more per tile later on
-
-    fim_normalize_sum1(psf, pM, pN, pP);
-    if(1)
-    {
-        psf = psf_autocrop(psf, &pM, &pN, &pP,
-                           M, N, P, s);
-    }
+    if(!psf) psf=prepare_psf(s,M,N,P,&pM,&pN,&pP);
+#ifdef DW_CUDA
+    if(automatic && (s->zcrop>0 || s->auto_zcrop>0))
+        cuda_layout(s,M,N,P,psf,pM,pN,pP);
+#endif
 
 
     if(s->verbosity > 0)
@@ -2942,6 +3070,9 @@ int dw_run(dw_opts * s)
 
     ttags_free(&T);
 
+#ifdef DW_CUDA
+    s->tiling_maxSize=original_limit;
+#endif
     if(s->verbosity > 1)
     {
         printf("Finalizing "); fflush(stdout);

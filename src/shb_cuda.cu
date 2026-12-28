@@ -5,6 +5,11 @@
 #include <cstdlib>
 #include <climits>
 #include <utility>
+#if defined(__linux__) && __has_include(<nvml.h>)
+#include <dlfcn.h>
+#include <nvml.h>
+#define DW_NVML 1
+#endif
 
 // Fatal errors follow the CLI's existing processing-error convention.
 #define CUDA(call) do { cudaError_t e_=(call); if(e_!=cudaSuccess){ \
@@ -21,6 +26,68 @@ struct dw_gpu {
 };
 constexpr int threads=256;
 static int blocks(int n) { return 1+(n-1)/threads; }
+
+size_t gpu_free_bytes(void)
+{
+    size_t available,total;
+    CUDA(cudaMemGetInfo(&available,&total));
+#ifdef DW_NVML
+    // WSL may report more CUDA memory than is physically free on Windows.
+    void *lib=dlopen("libnvidia-ml.so.1",RTLD_LAZY|RTLD_LOCAL);
+    if(lib){
+        auto init=(decltype(&nvmlInit_v2))dlsym(lib,"nvmlInit_v2");
+        auto stop=(decltype(&nvmlShutdown))dlsym(lib,"nvmlShutdown");
+        auto find=(decltype(&nvmlDeviceGetHandleByUUID))dlsym(lib,"nvmlDeviceGetHandleByUUID");
+        auto memory=(decltype(&nvmlDeviceGetMemoryInfo))dlsym(lib,"nvmlDeviceGetMemoryInfo");
+        if(init && stop && find && memory && init()==NVML_SUCCESS){
+            int id;
+            cudaDeviceProp prop;
+            CUDA(cudaGetDevice(&id));
+            CUDA(cudaGetDeviceProperties(&prop,id));
+            char uuid[48]="GPU-";
+            int pos=4;
+            for(int i=0;i<16;i++){
+                if(i==4 || i==6 || i==8 || i==10) uuid[pos++]='-';
+                pos+=snprintf(uuid+pos,sizeof(uuid)-pos,"%02x",(unsigned char)prop.uuid.bytes[i]);
+            }
+            nvmlDevice_t dev;
+            nvmlMemory_t info;
+            if(find(uuid,&dev)==NVML_SUCCESS && memory(dev,&info)==NVML_SUCCESS){
+                fprintf(stderr,"VRAM: CUDA %zu MiB, NVML %llu MiB free\n",
+                        available>>20,(unsigned long long)(info.free>>20));
+                if(info.free<available) available=info.free;
+            }
+            stop();
+        }
+        dlclose(lib);
+    }
+#endif
+    return available;
+}
+
+// Plan without reserving scratch space. Actual execution uses two separate
+// cuFFT plans, so count both work areas, even though they run sequentially.
+size_t gpu_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
+                    int weighted,size_t budget)
+{
+    if(a<1 || b<1 || c<1 || a>INT_MAX/b/c) return SIZE_MAX;
+    size_t bytes=sizeof(float)*(m*n*p+(3+weighted)*a*b*c)
+                 +2*sizeof(cufftComplex)*(a/2+1)*b*c+sizeof(double);
+    if(bytes>budget) return bytes;
+    const cufftType types[]={CUFFT_R2C,CUFFT_C2R};
+    for(auto type:types){
+        cufftHandle plan;
+        if(cufftCreate(&plan)!=CUFFT_SUCCESS) return SIZE_MAX;
+        size_t scratch=0;
+        cufftResult status=cufftSetAutoAllocation(plan,0);
+        if(status==CUFFT_SUCCESS)
+            status=cufftMakePlan3d(plan,c,b,a,type,&scratch);
+        FFT(cufftDestroy(plan));
+        if(status!=CUFFT_SUCCESS || scratch>SIZE_MAX-bytes) return SIZE_MAX;
+        bytes+=scratch;
+    }
+    return bytes;
+}
 
 template<class T> static void alloc(T *&dst,size_t n,const void *src=nullptr)
 {
