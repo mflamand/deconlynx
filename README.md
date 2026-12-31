@@ -79,9 +79,28 @@ share one workspace sized for the larger requirement, both in trials and
 in reconstruction. Automatic sizing counts this buffer once and reserves
 15% of free VRAM. Look for `CUDA joint trial:` to compare layouts and
 `CUDA auto:` for the final choice. The log lists trial times, dimensions,
-estimated peak memory and cache hits. Decisions are reused within the
-process, not written to disk. The fastest FFT pair need not give the fastest
-whole job, especially for short runs.
+estimated peak memory and cache hits. The fastest FFT pair need not give
+the fastest whole job, especially for short runs.
+
+### Persistent CUDA tuning cache
+
+With `--cuda-fft-auto`, subsequent processes reuse the winning grid and
+measured pair time for each tile shape. The key includes the GPU UUID,
+cuFFT and CUDA driver API versions, source dimensions, tile padding,
+boundary quality, tile dimensions and minimum FFT dimensions (including
+effective PSF support). Cached decisions are not cuFFT plans or images.
+The planner still compares layouts, checks current free memory and queries
+the winning grid's workspace. It retunes if that grid no longer fits or
+a previously budget-rejected candidate becomes eligible. Look for
+`CUDA FFT disk hit:` in the log.
+
+- Windows: `%LOCALAPPDATA%\Deconwolf\cuda-fft`.
+- Linux/WSL: `$XDG_CACHE_HOME/deconwolf/cuda-fft` or
+  `~/.cache/deconwolf/cuda-fft`.
+- Set `DW_CUDA_FFT_CACHE` to a writable directory to override the location,
+  or to `off` to bypass disk reads and writes. In-process reuse remains active.
+  Use a fresh directory to force new timings. Missing, malformed or
+  inaccessible records fall back to normal tuning.
 
 **Extra padding or different tiles can change the reconstruction**, including
 boundary weights, tile seams and the starting estimate. Timing noise can

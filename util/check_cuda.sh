@@ -8,6 +8,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cc -O2 "$(dirname "$0")/cuda_check.c" -ltiff -lm -o "$tmp/check"
 cd "$tmp"
+# Keep the cold-cache assertions independent of the user's previous runs.
+export DW_CUDA_FFT_CACHE="$tmp/fft-cache"
 ./check
 for q in 0 1 2; do
     args=(--iter 12 --float --threads 2 --verbose 0 --bq "$q" image.tif psf.tif)
@@ -66,6 +68,16 @@ grep -q '^CUDA joint trial: 1 tile(s)' joint.tif.log.txt
 grep -q '^CUDA joint trial: 4 tile(s)' joint.tif.log.txt
 test "$(grep -c '^CUDA FFT cache hit:' joint.tif.log.txt)" -eq "$(grep -c '^job:' joint.tif.log.txt)"
 ./check joint.tif joint.tif
+# Start a new process. A disk hit still checks current cuFFT workspace.
+"$gpu" --method shbcuda --cuda-fft-auto --tilepad 5 --bq 2 --iter 12 --float --threads 2 --verbose 0 --out warm.tif image.tif psf.tif
+grep -q '^CUDA FFT disk hit:' warm.tif.log.txt
+if grep -q '^CUDA FFT trial:' warm.tif.log.txt; then exit 1; fi
+./check joint.tif warm.tif
+# Corrupt only the temporary test cache. Invalid records must be replaced.
+for record in "$DW_CUDA_FFT_CACHE"/*.txt; do printf 'bad\n' > "$record"; done
+"$gpu" --method shbcuda --cuda-fft-auto --tilepad 5 --bq 2 --iter 12 --float --threads 2 --verbose 0 --out repair.tif image.tif psf.tif
+grep -q '^CUDA FFT trial:' repair.tif.log.txt
+grep -q '^CUDA FFT disk cache: saved' repair.tif.log.txt
 # A periodic convolution must keep the original grid, even when requested.
 "$gpu" --method shbcuda --cuda-fft-auto --bq 0 --iter 12 --float --threads 2 --verbose 0 --out periodic.tif image.tif psf.tif
 if grep -q '^CUDA FFT' periodic.tif.log.txt; then exit 1; fi
