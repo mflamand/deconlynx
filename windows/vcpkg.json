@@ -1,7 +1,7 @@
 {
   "name":"deconwolf-native",
   "version-string":"0.4.7",
-  "builtin-baseline":"6ade29bbd5a4c7e99439ec52adbc63c073953a57",
+  "builtin-baseline":"9eec002df1cd109f8f104cd966a763daf9751489",
   "dependencies":[
     "getopt","gsl","libpng",
     {"name":"tiff","default-features":false,"features":["zip","jpeg"]},
