@@ -26,7 +26,19 @@ if not exist obj mkdir obj
 if not exist bin mkdir bin
 if /i "%1"=="link" goto link
 if /i "%1"=="c" goto ccode
-nvcc -std=c++17 -O3 -arch=%DW_ARCH% -Xcompiler=/MD -c "%SRC%\shb_cuda.cu" -o obj\shb_cuda.obj || exit /b 1
+rem Keep single-target builds fast. For distribution, embed native kernels
+rem for CUDA 13.5 targets through sm_120 and only one forward JIT fallback.
+set "GPU_FLAGS=-arch=%DW_ARCH%"
+if /i not "%DW_ARCH%"=="universal" goto compile_cuda
+set "GPU_FLAGS="
+for %%a in (75 80 86 87 88 89 90 100 103 107 110 120) do call :add_target %%a
+set "GPU_FLAGS=%GPU_FLAGS% -gencode=arch=compute_120,code=compute_120"
+goto compile_cuda
+:add_target
+set "GPU_FLAGS=%GPU_FLAGS% -gencode=arch=compute_%1,code=sm_%1"
+exit /b 0
+:compile_cuda
+nvcc -std=c++17 -O3 %GPU_FLAGS% -Xcompiler=/MD -c "%SRC%\shb_cuda.cu" -o obj\shb_cuda.obj || exit /b 1
 if /i "%1"=="cuda" exit /b 0
 :ccode
 rem clang-cl supports GNU C features while retaining the MSVC ABI for nvcc.

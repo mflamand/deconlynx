@@ -39,6 +39,31 @@ if ($LASTEXITCODE) { throw 'Native build failed' }
 & "$env:DW_NATIVE_BUILD\bin\dw-cuda.exe" --version
 ```
 
+### One Windows executable for multiple NVIDIA GPUs
+
+With the same LLVM and vcpkg setup, use the following settings instead
+of a single GPU target. Run a full build so the CUDA object is regenerated.
+
+```powershell
+$env:DW_ARCH = 'universal'
+$env:DW_NATIVE_BUILD = Join-Path $PWD.Path 'build\native-universal'
+.\windows\build.cmd
+if ($LASTEXITCODE) { throw 'Universal build failed' }
+& "$env:DW_NATIVE_BUILD\bin\dw-cuda.exe" --version
+```
+
+This preset targets CUDA Toolkit 13.5. It embeds native kernels for
+`sm_75`, `sm_80`, `sm_86`, `sm_87`, `sm_88`, `sm_89` (RTX 2000 Ada),
+`sm_90`, `sm_100`, `sm_103`, `sm_107`, `sm_110` and `sm_120`, plus
+`compute_120` PTX for compatible newer GPUs. Older toolkits may not
+recognize every target. For a faster local build, set a single target
+such as `sm_89` instead.
+
+Copy the entire `bin` directory, not just `dw-cuda.exe`. The destination
+needs a compatible NVIDIA driver for CUDA and the x64 Visual C++ runtime.
+Use `--method shbcuda` to test CUDA without automatic fallback. The
+Windows executable is not a Linux or WSL build.
+
 ## Automatic GPU selection
 
 Use `--gpu` to let Deconwolf choose a backend for SHB deconvolution.
