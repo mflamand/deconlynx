@@ -108,8 +108,9 @@ Relative L2 error against unmodified upstream CPU SHB (acceptance: below 1e-4):
 
 ## Scope
 
-CPU: TIFF I/O, PSF preparation and FFT, initialization and stopping logic.
-GPU: boundary weights, resident iterates, extrapolation, forward and adjoint 3D
+CPU: TIFF I/O, PSF cropping and normalization, initialization and stopping logic.
+GPU: PSF padding, peak alignment and FFT, boundary weights, resident
+iterates, extrapolation, forward and adjoint 3D
 cuFFT convolutions, ratio, error reduction and positivity. The final buffer swap
 matches upstream CPU SHB, which returns the previous iterate. Specify multiple
 iterations explicitly. This is not a port of the separate unaccelerated RL method.
@@ -125,18 +126,29 @@ the output log for 'cuFFT plans: created' and 'cuFFT plans: reused'.
 
 ## PSF spectrum cache
 
-The first tile computes the padded, centered PSF transform with FFTW and
-uploads it once. The plan pair owns this read-only device spectrum. The
+On a cache miss, CUDA uploads the compact PSF into the existing convolution
+scratch buffer. The first maximum in X-fastest order defines the origin.
+CUDA clears the real work buffer and scatters the samples into it, wrapping
+the shift against the padded FFT dimensions. The existing forward cuFFT plan
+writes directly to the cached spectrum before the scratch buffers are reused
+for boundary weights or iteration. No additional full-volume allocation is
+needed. The plan pair owns this read-only device spectrum. The
 cache also keeps one copy of the cropped, normalized real PSF on the host.
 Reuse requires the same device, padded dimensions, PSF dimensions and
 byte-identical PSF samples. A different PSF replaces the spectrum; a new
 plan shape or end of run releases it. No second device spectrum is needed.
 Full diagnostic dumps bypass PSF and boundary weight reuse.
 
-Log entries report lookup time, FFTW planning, padding/centering, forward
-FFT (including in-place layout conversion), and device setup in seconds.
-Set DW_DISABLE_PSF_CACHE=1 for a control run that repeats PSF preparation
-and upload without disabling cuFFT plan reuse. Unset it for normal operation.
+Look for `PSF transform: cuFFT` on misses. `PSF device setup` includes
+the compact upload, padding, centering and completed transform. Hits skip
+all four steps. For an FFTW control, set `DW_DISABLE_CUDA_PSF=1` or request
+a full diagnostic dump. In that path, `PSF miss` reports host planning,
+preparation and FFT separately from the device spectrum upload. CUDA still
+performs the iterations. Keep the layout and FFT grid fixed when comparing
+results because FFTW and cuFFT need not round identically.
+
+Set `DW_DISABLE_PSF_CACHE=1` to repeat PSF preparation without disabling
+cuFFT plan reuse. Unset both variables for normal operation.
 The mixed-size regression test checks two hits and two misses, then forces
 four misses and compares the resulting volumes.
 

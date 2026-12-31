@@ -24,6 +24,10 @@ static void generate(const char *path,int w,int h,int d,int psf)
                     : 8+500*exp(-.13*sq(a)-.16*sq(b)-.08*sq(c))
                        +170*exp(-.28*sq(x-1)-.25*sq(y-4)-.2*sq(z-1))
                        +((x*31+y*17+z*11)%7);
+                // Equal maxima in separate CUDA blocks exercise the first-index
+                // tie break. Neither peak lies at the geometric centre.
+                if(psf==2 && ((x==3 && y==2 && z==2) ||
+                              (x==7 && y==6 && z==5))) row[x]=2.f;
             }
             CHECK(TIFFWriteScanline(f,row,y,0)==1);
         }
@@ -38,6 +42,7 @@ int main(int argc,char **argv)
         // off-center feature make a mistaken adjoint or boundary shift visible.
         generate("image.tif",65,52,13,0);
         generate("psf.tif",11,9,7,1);
+        generate("tied.tif",11,9,7,2);
         return 0;
     }
     CHECK(argc==3);

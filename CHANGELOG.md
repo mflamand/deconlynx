@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### CUDA PSF preparation
+
+- On a spectrum cache miss, CUDA SHB uploads the compact PSF, finds its
+  first maximum, pads and centers it on the GPU and reuses the forward
+  cuFFT plan. Full diagnostic dumps and `DW_DISABLE_CUDA_PSF=1` retain
+  the FFTW path. CPU and OpenCL preprocessing are unchanged.
+
 ### Linux and WSL2 executable
 
 - Linux builds now produce `deconlynx` and a relative `dw` symlink.

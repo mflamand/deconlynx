@@ -457,10 +457,69 @@ size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
 
 static void prepare_weights(dw_gpu &g);
 
+// A normalized PSF has a positive peak. For positive floats the unsigned
+// bit pattern preserves ordering. Complementing the index selects the first
+// equal maximum, just like fim_argmax on the zero-padded, X-fastest volume.
+using peak_t = unsigned long long;
+__global__ void psf_peak(const float *src,int count,peak_t *peak)
+{
+    __shared__ peak_t best[threads];
+    int i=blockIdx.x*blockDim.x+threadIdx.x, t=threadIdx.x;
+    float v=i<count ? src[i] : 0.f;
+    best[t]=v>0.f ? (peak_t(__float_as_uint(v))<<32) | ~unsigned(i) : 0;
+    __syncthreads();
+    for(int step=threads/2;step;step/=2){
+        if(t<step && best[t+step]>best[t]) best[t]=best[t+step];
+        __syncthreads();
+    }
+    if(!t) atomicMax(peak,best[0]);
+}
+
+// Scatter each compact sample exactly once into a cleared work volume.
+// Wrapping against the FFT grid (not the PSF size) fuses insertion and
+// the negative circular shift, even for off-centre or asymmetric PSFs.
+__global__ void center_psf(const float *src,int nx,int ny,int count,
+                           const peak_t *peak,float *dst,int a,int b,int c)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count) return;
+    int mid=*peak ? int(~unsigned(*peak)) : 0;
+    int x=i%nx-mid%nx, y=(i/nx)%ny-(mid/nx)%ny, z=i/(nx*ny)-mid/(nx*ny);
+    if(x<0) x+=a;
+    if(y<0) y+=b;
+    if(z<0) z+=c;
+    dst[x+a*(y+b*z)]=src[i];
+}
+
+static void transform_psf(dw_gpu &g,dw_psf_key key,cufftComplex *out)
+{
+    // Before the first convolution, spectrum holds at least total floats
+    // and the iteration error scalar is unused. Borrow both; no extra VRAM.
+    static_assert(sizeof(peak_t)==sizeof(double),"peak scratch size");
+    auto src=reinterpret_cast<float *>(g.spectrum);
+    auto peak=reinterpret_cast<peak_t *>(g.error);
+    int count=int(key.m*key.n*key.p);
+    CUDA(cudaMemcpy(src,key.data,sizeof(float)*count,cudaMemcpyHostToDevice));
+    CUDA(cudaMemset(peak,0,sizeof(peak_t)));
+    psf_peak<<<blocks(count),threads>>>(src,count,peak);
+    CUDA(cudaGetLastError());
+    CUDA(cudaMemset(g.work,0,sizeof(float)*g.total));
+    center_psf<<<blocks(count),threads>>>(src,int(key.m),int(key.n),count,
+                                          peak,g.work,g.a,g.b,g.c);
+    CUDA(cudaGetLastError());
+    FFT(cufftExecR2C(g.forward,g.work,out));
+    // Include completed FFT work in the per-miss setup measurement.
+    CUDA(cudaStreamSynchronize(0));
+}
+
 dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
                   const float *image,const float *x,int weighted,const void *psf,
-                  dw_psf_key key,dw_gpu_plans **slot,FILE *log)
+                  dw_psf_key key,int psf_hit,dw_gpu_plans **slot,FILE *log)
 {
+    if(key.m<1 || key.n<1 || key.p<1 || key.m>a || key.n>b || key.p>c){
+        fprintf(stderr,"CUDA: PSF does not fit the FFT grid\n");
+        exit(EXIT_FAILURE);
+    }
     if(a<1 || b<1 || c<1 || a>INT_MAX/b/c || (a/2+1)>INT_MAX/b/c){
         fprintf(stderr,"CUDA: unsupported padded volume; use smaller tiles\n");
         exit(EXIT_FAILURE);
@@ -493,9 +552,9 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     auto g=plans->tile;
     bool buffers=g && g->m==m && g->n==n && g->p==p &&
                  bool(g->weight)==bool(weighted) && !std::getenv("DW_DISABLE_TILE_CACHE");
-    // A non-null spectrum means the PSF has been regenerated, even if its
-    // dimensions did not change. Never reuse weights in that case.
-    bool weights=weighted && buffers && !psf && !std::getenv("DW_DISABLE_WEIGHT_CACHE");
+    // Both a hit and a cuFFT miss have no host spectrum. Only an actual
+    // hit permits reuse of the boundary weights for this tile.
+    bool weights=weighted && buffers && psf_hit && !std::getenv("DW_DISABLE_WEIGHT_CACHE");
     if(!buffers){
         free_tile(g);
         plans->tile=g=new dw_gpu{};
@@ -520,7 +579,7 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     CUDA(cudaMemcpy(g->x,x,sizeof(float)*g->total,cudaMemcpyHostToDevice));
     CUDA(cudaMemcpy(g->prev,g->x,sizeof(float)*g->total,cudaMemcpyDeviceToDevice));
     // The spectrum is read-only in multiply(). It shares the plans' lifetime.
-    if(psf){
+    if(!psf_hit){
         size_t count=size_t(key.m)*key.n*key.p;
         delete[] plans->key.data;
         float *copy=new float[count];
@@ -528,7 +587,11 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
         plans->key={copy,key.m,key.n,key.p};
         auto start=std::chrono::steady_clock::now();
         if(!plans->psf) alloc(plans->psf,g->freq);
-        CUDA(cudaMemcpy(plans->psf,psf,sizeof(cufftComplex)*g->freq,cudaMemcpyHostToDevice));
+        if(psf)
+            CUDA(cudaMemcpy(plans->psf,psf,sizeof(cufftComplex)*g->freq,cudaMemcpyHostToDevice));
+        else
+            transform_psf(*g,key,plans->psf);
+        if(log) fprintf(log,"PSF transform: %s\n",psf ? "FFTW" : "cuFFT");
         if(log) fprintf(log,"PSF device setup: %.6f s\n",
             std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
     } else if(!plans->psf){

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 unset DW_DISABLE_PSF_CACHE DW_DISABLE_TILE_CACHE DW_DISABLE_WEIGHT_CACHE
-unset DW_DISABLE_CUDA DW_DISABLE_OPENCL
+unset DW_DISABLE_CUDA DW_DISABLE_OPENCL DW_DISABLE_CUDA_PSF
 gpu=$(realpath "$1")
 cpu=$(realpath "${2:-$1}")
 tmp=$(mktemp -d)
@@ -15,9 +15,17 @@ for q in 0 1 2; do
     args=(--iter 12 --float --threads 2 --verbose 0 --bq "$q" image.tif psf.tif)
     "$cpu" --method shb --out "cpu$q.tif" "${args[@]}"
     "$gpu" --method shbcuda --out "gpu$q.tif" "${args[@]}"
+    grep -q '^PSF transform: cuFFT' "gpu$q.tif.log.txt"
     printf 'bq=%s ' "$q"
     ./check "cpu$q.tif" "gpu$q.tif"
 done
+# Change only PSF preparation. Padding, SHB iterations and device stay fixed.
+args=(--method shbcuda --iter 12 --float --threads 2 --verbose 0 --bq 2 image.tif tied.tif)
+"$gpu" --out tie_gpu.tif "${args[@]}"
+DW_DISABLE_CUDA_PSF=1 "$gpu" --out tie_host.tif "${args[@]}"
+grep -q '^PSF transform: cuFFT' tie_gpu.tif.log.txt
+grep -q '^PSF transform: FFTW' tie_host.tif.log.txt
+./check tie_host.tif tie_gpu.tif
 # Upstream returns the preceding update; compare like with like.
 "$gpu" --method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 --out latest.tif image.tif psf.tif
 ./check cpu2.tif latest.tif
@@ -50,6 +58,7 @@ awk '/^Shared cuFFT workspace:/ {
 END { if (!areas || areas != plans) exit 1 }' tiled_gpu.tif.log.txt
 test "$(grep -c 'boundary weights: CUDA' tiled_gpu.tif.log.txt)" -eq 4
 test "$(grep -c 'PSF cache: hit' tiled_gpu.tif.log.txt)" -eq 2
+test "$(grep -c '^PSF transform: cuFFT' tiled_gpu.tif.log.txt)" -eq 2
 # Two distinct edge shapes, each used twice. Do not assert a specific
 # winner: trial timing varies by device and padding changes the SHB domain.
 "$gpu" --method shbcuda --cuda-fft-auto --out tuned.tif "${args[@]}"

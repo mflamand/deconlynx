@@ -162,7 +162,12 @@ one warm-up and three forward/inverse pairs per viable grid, then sums the
 best pair times across **all** tiles, counting repeated shapes each time.
 The finer layout must save more than 10% of estimated FFT time to win.
 This is a bounded search, not a guarantee of the shortest wall time:
-CPU PSF setup, transfers, non-FFT kernels and disk I/O are not timed.
+PSF setup, transfers, non-FFT kernels and disk I/O are not timed by the planner.
+
+CUDA SHB uses the GPU for PSF padding, centering and the forward cuFFT
+even without `--cuda-fft-auto`. To compare with the earlier CPU FFTW
+preparation, set `DW_DISABLE_CUDA_PSF=1`. See the
+[PSF cache and validation notes](CUDA-WSL.md#psf-spectrum-cache).
 
 Use `--tilesize 0` to force untiled execution or a positive size to fix
 the layout and tune only its FFT grids. As before, explicit layouts bypass

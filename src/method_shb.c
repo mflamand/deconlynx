@@ -189,15 +189,20 @@ float * deconvolve_shb(float * restrict im,
     struct timespec begin, checked, planned, prepared, transformed;
     dw_gettime(&begin);
     int hit = 0;
+    int device_psf = 0;
 #ifdef DW_CUDA
     dw_psf_key key = {psf,pM,pN,pP};
     // Compare after normalization and cropping. Equal tile sizes alone do not
     // guarantee equal optics. Full dumps still need the padded spatial PSF.
     if(s->method == DW_METHOD_SHBCUDA && !s->fulldump && !getenv("DW_DISABLE_PSF_CACHE"))
         hit = gpu_psf_hit(s->cuda_plans,wM,wN,wP,key);
+    // Full dumps need the spatial host volume. Keep FFTW available as a
+    // numerical control without changing the iterative CUDA backend.
+    device_psf = s->method == DW_METHOD_SHBCUDA && !s->fulldump &&
+                 !getenv("DW_DISABLE_CUDA_PSF");
 #endif
     dw_gettime(&checked);
-    if(!hit)
+    if(!hit && !device_psf)
     {
         ff = dw_fft_new(s->nThreads_FFT, s->verbosity, s->log, wM, wN, wP, s->fftw3_planning);
         dw_gettime(&planned);
@@ -333,7 +338,7 @@ float * deconvolve_shb(float * restrict im,
     if(s->method == DW_METHOD_SHBCUDA)
     {
         gpu = gpu_start(M,N,P,wM,wN,wP,im,x,s->borderQuality > 0,cK,
-                        key,&s->cuda_plans,s->log);
+                        key,hit,&s->cuda_plans,s->log);
         fim_free(psf);
         if(cK) fim_free(cK);
         cK = NULL;
