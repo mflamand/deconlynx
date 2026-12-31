@@ -1,0 +1,25 @@
+# DeconLynx changelog
+
+## Unreleased
+
+### Documentation
+
+- Adopted DeconLynx as the name of the independent `cuda-wsl` fork.
+  The repository, branch, executable names, version output, environment
+  variables and cache locations have not changed. No script migration is needed.
+- Added [credits](AUTHORS.md) and [citation guidance](README.md#citation-and-license).
+
+### Earlier work on this branch
+
+These changes predate the rename and are relative to
+[upstream Deconwolf 76c7bbe](https://github.com/elgw/deconwolf/commit/76c7bbe1d0713a9ed330740dd2052afd3b84741d).
+
+- Added CUDA/cuFFT SHB and automatic CUDA, OpenCL or CPU selection via
+  `--gpu`. Added `--cuda-latest` to save update N rather than N-1.
+- Added VRAM-aware tiling, shared cuFFT scratch space and reuse of plans,
+  PSF spectra, boundary weights and device allocations across compatible tiles.
+- Added optional joint FFT and tile tuning with persistent GPU-specific
+  timings. Padding and tile changes can affect the reconstructed volume.
+- Added WSL2 validation and native Windows build support, including an
+  optional multi-architecture CUDA build, LLVM 23 setup and a pinned
+  vcpkg registry baseline of `2026.10.16`.

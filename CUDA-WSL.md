@@ -1,6 +1,11 @@
-# Deconwolf CUDA on WSL2
+# DeconLynx: CUDA builds and validation for WSL2 and Windows
 
-Experimental branch `cuda-wsl` based on [upstream Deconwolf](https://github.com/elgw/deconwolf/commit/76c7bbe1d0713a9ed330740dd2052afd3b84741d).
+[DeconLynx](README.md) is an independent fork based on
+[this Deconwolf revision](https://github.com/elgw/deconwolf/commit/76c7bbe1d0713a9ed330740dd2052afd3b84741d).
+Build the `cuda-wsl` branch for these tests. The existing `dw` and
+`dw-cuda.exe` names, CMake targets and `DW_*` settings are intentional.
+See [project credits](AUTHORS.md) for the original method and fork contributions.
+
 Tested on Ubuntu 24.04, CUDA 13.1, GeForce RTX 3080 (10 GiB). No system install needed.
 
 ## Build from this repository in Ubuntu
@@ -38,6 +43,10 @@ before processing, not after an allocation or kernel error during a run.
   paths. Without this flag, SHB retains its historical previous-update output.
 
 ## Native Windows build
+
+For LLVM 23, the pinned vcpkg registry and the universal CUDA executable,
+see the [Windows walkthrough](README.md#native-windows-build-with-llvm-23).
+The example here uses the default output directory and a single GPU target.
 
 Use a Visual Studio x64 C++ installation, the NVIDIA CUDA Toolkit, LLVM
 with clang-cl and OpenMP, and vcpkg. The script uses an external tools

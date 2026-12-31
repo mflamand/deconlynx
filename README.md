@@ -1,9 +1,37 @@
-# Deconwolf
+# DeconLynx
 
-Deconwolf[^1] performs 3-D deconvolution of wide-field fluorescence images.
-This experimental `cuda-wsl` branch adds NVIDIA CUDA support and automatic
-backend selection. See the [build and validation guide](CUDA-WSL.md) for
-WSL2 and native Windows. The upstream installers do not include these changes.
+DeconLynx deconvolves 3D widefield fluorescence microscopy images. It is
+an independent fork of [Deconwolf](https://github.com/elgw/deconwolf)[^1],
+not an official Deconwolf release. It retains the original Scaled Heavy
+Ball (SHB) algorithm, CPU and OpenCL implementations, and PSF tools.
+
+The experimental `cuda-wsl` branch adds a CUDA/cuFFT implementation of SHB.
+With `--gpu`, DeconLynx selects CUDA, OpenCL or CPU before processing.
+On CUDA, it sizes tiles using available GPU memory. The optional
+[`--cuda-fft-auto` planner](#experimental-cuda-fft-tuning) compares FFT
+dimensions and tile layouts. Different padding or tiles can change the
+reconstruction, so leave tuning off when comparing against the original grid.
+
+## Quick start
+
+Build from this branch for [Windows](#native-windows-build-with-llvm-23)
+or [Linux/WSL2](CUDA-WSL.md#build-from-this-repository-in-ubuntu).
+Upstream installers do not include the DeconLynx changes.
+
+With the Linux executable on PATH, supply a TIFF stack and its point
+spread function (PSF). This example requests 50 updates and float output:
+
+```bash
+dw --gpu --cuda-latest --iter 50 --float --out result.tif image.tif psf.tif
+```
+
+On Windows, run the same options with `.\dw-cuda.exe` from the build's
+`bin` directory. The name change is documentation-only: existing commands,
+`DW_*` variables and cache paths still work. Version output still identifies
+the program as `deconwolf`.
+
+See the [build and validation guide](CUDA-WSL.md), [change history](CHANGELOG.md)
+and [project credits](AUTHORS.md).
 
 ## Native Windows build with LLVM 23
 
@@ -66,8 +94,8 @@ Windows executable is not a Linux or WSL build.
 
 ## Automatic GPU selection
 
-Use `--gpu` to let Deconwolf choose a backend for SHB deconvolution.
-Without `--gpu` or an explicit method, Deconwolf runs on the CPU.
+Use `--gpu` to let DeconLynx choose a backend for SHB deconvolution.
+Without `--gpu` or an explicit method, DeconLynx runs on the CPU.
 
 ```bash
 dw --gpu --iter 20 --float --out result.tif image.tif psf.tif
@@ -79,7 +107,7 @@ build directory, use `.\build\native\bin\dw-cuda.exe` from the repository
 root. Replace `image.tif` and `psf.tif` with
 your image stack and point spread function.
 
-Deconwolf tries the backends included in your build in this order:
+DeconLynx tries the backends included in your build in this order:
 
 | Priority | Backend | When selected |
 | --- | --- | --- |
@@ -170,16 +198,17 @@ Leave this option off for the original grid or reproducible comparisons.
 It does not affect periodic boundaries (`--bq 0`), CPU or OpenCL execution.
 The separate `--noplan` option controls FFTW, not cuFFT tuning.
 
-## Upstream resources
+## Citation and license
 
-To get started, please see the [documentation](https://elgw.github.io/deconwolf/).
+If you use DeconLynx in research, cite the original Deconwolf paper[^1]
+and identify the DeconLynx commit you ran. For reproducibility, record the
+selected backend, iteration convention, boundary quality, FFT grid and
+tile layout from the run log. See [AUTHORS.md](AUTHORS.md) for attribution
+and [LICENSE](LICENSE) for the GNU GPL version 3 terms.
 
-For Windows 11, Binaries/installers can be found at the [releases
-page](https://github.com/elgw/deconwolf/releases).
-
-A few showcases can be found at
-[deconwolf.fht.org/](https://deconwolf.fht.org/).
-
+The [original documentation](https://elgw.github.io/deconwolf/),
+[Windows releases](https://github.com/elgw/deconwolf/releases) and
+[showcases](https://deconwolf.fht.org/) refer to upstream Deconwolf.
 
 [^1]: E. Wernersson et al. "Deconwolf enables high-performance
     deconvolution of widefield fluorescence microscopy images", in
