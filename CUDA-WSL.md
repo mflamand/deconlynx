@@ -59,6 +59,26 @@ is unset. It links the CUDA runtime statically, copies cuFFT beside the executab
 and delays loading cuFFT and OpenCL until needed. Without cuFFT, --gpu can
 still use OpenCL or CPU. The WSL test script requires a Linux build.
 
+### Comparing LLVM versions on Windows
+
+To build with a second LLVM installation without changing the vcpkg baseline,
+use absolute paths for the compiler root and a separate output directory.
+The LLVM root must supply clang-cl, its resource headers, libomp.lib and
+libomp.dll. Keep DW_TOOLS and the installed vcpkg packages unchanged.
+For example, from the repository root in a fresh PowerShell session:
+
+```powershell
+$env:DW_LLVM_ROOT = (Resolve-Path ..\native-win\llvm23).Path
+$env:DW_NATIVE_BUILD = "$PWD\build\native-llvm23"
+$env:DW_ARCH = "sm_120"  # Change for your GPU.
+.\windows\build.cmd
+& "$env:DW_NATIVE_BUILD\bin\dw-cuda.exe" --version
+```
+
+Without these overrides the build uses the original llvm directory and
+build\native. Use a different output directory per compiler so each executable
+loads its matching OpenMP runtime.
+
 ## Numerical check
 
 The optional second argument to check_cuda.sh is an independent upstream CPU binary.

@@ -5,13 +5,18 @@ set "SRC=%~dp0..\src"
 if not defined DW_TOOLS set "DW_TOOLS=%~dp0..\..\native-win"
 if not defined CUDA_PATH exit /b 1
 if not defined DW_ARCH set "DW_ARCH=sm_86"
-if not exist "%~dp0..\build\native" mkdir "%~dp0..\build\native" || exit /b 1
-cd /d "%~dp0..\build\native" || exit /b 1
+rem Optional absolute paths let compiler comparisons share the same vcpkg
+rem tree without replacing the working compiler, its objects or its runtime.
+if not defined DW_NATIVE_BUILD set "DW_NATIVE_BUILD=%~dp0..\build\native"
+if not defined DW_LLVM_ROOT set "DW_LLVM_ROOT=%DW_TOOLS%\llvm"
+if not exist "%DW_NATIVE_BUILD%" mkdir "%DW_NATIVE_BUILD%" || exit /b 1
+cd /d "%DW_NATIVE_BUILD%" || exit /b 1
 if not defined VSROOT for /f "usebackq tokens=*" %%v in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%v"
 if not defined VSROOT exit /b 1
 call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
 set "DEP=%DW_TOOLS%\vcpkg_installed\x64-windows"
-set "LLVM=%DW_TOOLS%\llvm"
+set "LLVM=%DW_LLVM_ROOT%"
+if not exist "%LLVM%\bin\clang-cl.exe" exit /b 1
 set "PATH=%LLVM%\bin;%CUDA_PATH%\bin\x64;%CUDA_PATH%\bin;%PATH%"
 rem Static cudart and delayed imports let CPU/OpenCL run without NVIDIA DLLs.
 for %%d in ("%CUDA_PATH%\bin\x64\cufft64_*.dll" "%CUDA_PATH%\bin\cufft64_*.dll") do if exist "%%~fd" set "FFT_DLL=%%~fd"
