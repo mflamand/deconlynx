@@ -38,6 +38,14 @@ args=(--iter 12 --float --threads 2 --verbose 0 --bq 1 --tilesize 40 --tilepad 5
 "$gpu" --method shbcuda --out tiled_gpu.tif "${args[@]}"
 ./check tiled_cpu.tif tiled_gpu.tif
 test "$(grep -c 'cuFFT plans: created' tiled_gpu.tif.log.txt)" -ge 2
+# A cache hit must not allocate another workspace. Check the size even
+# when a transform needs no external scratch on this GPU.
+awk '/^Shared cuFFT workspace:/ {
+    sub(/,$/,"",$7); sub(/\)$/,"",$9);
+    if ($4+0 != ($7+0 > $9+0 ? $7+0 : $9+0)) exit 1;
+    areas++
+} /^cuFFT plans: created/ { plans++ }
+END { if (!areas || areas != plans) exit 1 }' tiled_gpu.tif.log.txt
 test "$(grep -c 'boundary weights: CUDA' tiled_gpu.tif.log.txt)" -eq 4
 test "$(grep -c 'PSF cache: hit' tiled_gpu.tif.log.txt)" -eq 2
 # Two distinct edge shapes, each used twice. Do not assert a specific

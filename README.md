@@ -62,8 +62,10 @@ dw --gpu --cuda-fft-auto --cuda-latest --iter 50 --float --noplan --bq 1 --out t
 
 After tile sizing, CUDA times the original grid and nearby smooth sizes
 using a warm-up and three forward/inverse pairs per candidate. Extra volume
-is capped at 20%. The memory check includes both cuFFT workspaces and
-reserves 15% of free VRAM. The log lists trial times, selected dimensions,
+is capped at 20%. The forward and inverse cuFFT plans run serially and
+share one workspace sized for the larger requirement, both in trials and
+in reconstruction. Automatic sizing counts this buffer once and reserves
+15% of free VRAM. The log lists trial times, selected dimensions,
 estimated peak memory and cache hits. Decisions are reused within the
 process, not written to disk. The fastest FFT pair need not give the fastest
 whole job, especially for short runs.
