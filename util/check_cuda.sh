@@ -55,6 +55,17 @@ test "$(grep -c '^CUDA FFT selected:' tuned.tif.log.txt)" -eq 2
 test "$(grep -c '^CUDA FFT cache hit:' tuned.tif.log.txt)" -eq 2
 test "$(grep -c '^CUDA FFT trial:' tuned.tif.log.txt)" -ge 4
 ./check tuned.tif tuned.tif # Validate shape, finite pixels and nonzero norm.
+# Explicit tiling must not enter layout search or change BQ1 depth.
+if grep -q '^CUDA joint trial:' tuned.tif.log.txt; then exit 1; fi
+awk '/^CUDA FFT trial:/ {split($4,d,"x"); if(d[3]!=17) exit 1}' tuned.tif.log.txt
+# Both whole and split layouts fit this fixture. Test decisions and reuse
+# rather than asserting a hardware-specific winning grid.
+"$gpu" --method shbcuda --cuda-fft-auto --tilepad 5 --bq 2 --iter 12 --float --threads 2 --verbose 0 --out joint.tif image.tif psf.tif
+test "$(grep -c '^CUDA joint trial:' joint.tif.log.txt)" -eq 2
+grep -q '^CUDA joint trial: 1 tile(s)' joint.tif.log.txt
+grep -q '^CUDA joint trial: 4 tile(s)' joint.tif.log.txt
+test "$(grep -c '^CUDA FFT cache hit:' joint.tif.log.txt)" -eq "$(grep -c '^job:' joint.tif.log.txt)"
+./check joint.tif joint.tif
 # A periodic convolution must keep the original grid, even when requested.
 "$gpu" --method shbcuda --cuda-fft-auto --bq 0 --iter 12 --float --threads 2 --verbose 0 --out periodic.tif image.tif psf.tif
 if grep -q '^CUDA FFT' periodic.tif.log.txt; then exit 1; fi

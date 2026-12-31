@@ -60,18 +60,32 @@ Add `--cuda-fft-auto` to a CUDA-enabled build, for example:
 dw --gpu --cuda-fft-auto --cuda-latest --iter 50 --float --noplan --bq 1 --out tuned.tif image.tif psf.tif
 ```
 
-After tile sizing, CUDA times the original grid and nearby smooth sizes
-using a warm-up and three forward/inverse pairs per candidate. Extra volume
-is capped at 20%. The forward and inverse cuFFT plans run serially and
+Without an explicit `--tilesize`, this option compares the first two
+feasible XY layouts, starting with the whole volume. For every distinct
+tile shape (including overlap and the locally cropped PSF), CUDA tests the
+original FFT grid and nearby padded sizes against the VRAM budget. It times
+one warm-up and three forward/inverse pairs per viable grid, then sums the
+best pair times across **all** tiles, counting repeated shapes each time.
+The finer layout must save more than 10% of estimated FFT time to win.
+This is a bounded search, not a guarantee of the shortest wall time:
+CPU PSF setup, transfers, non-FFT kernels and disk I/O are not timed.
+
+Use `--tilesize 0` to force untiled execution or a positive size to fix
+the layout and tune only its FFT grids. As before, explicit layouts bypass
+automatic tile sizing. BQ 1 keeps the original Z length; BQ 2 may pad all
+three dimensions. Extra volume is capped at 20% per grid. The forward
+and inverse cuFFT plans run serially and
 share one workspace sized for the larger requirement, both in trials and
 in reconstruction. Automatic sizing counts this buffer once and reserves
-15% of free VRAM. The log lists trial times, selected dimensions,
+15% of free VRAM. Look for `CUDA joint trial:` to compare layouts and
+`CUDA auto:` for the final choice. The log lists trial times, dimensions,
 estimated peak memory and cache hits. Decisions are reused within the
 process, not written to disk. The fastest FFT pair need not give the fastest
 whole job, especially for short runs.
 
-**Extra padding can change the reconstruction**, including boundary weights
-and the starting estimate. Timing noise can also change the winning grid.
+**Extra padding or different tiles can change the reconstruction**, including
+boundary weights, tile seams and the starting estimate. Timing noise can
+also change the winning grid or layout.
 Leave this option off for the original grid or reproducible comparisons.
 It does not affect periodic boundaries (`--bq 0`), CPU or OpenCL execution.
 The separate `--noplan` option controls FFTW, not cuFFT tuning.
