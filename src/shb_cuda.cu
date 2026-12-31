@@ -74,8 +74,8 @@ size_t gpu_free_bytes(void)
     return available;
 }
 
-// Plan without reserving scratch space. Actual execution uses two separate
-// cuFFT plans, so count both work areas, even though they run sequentially.
+// Plan without allocating scratch. Both directions borrow the same buffer,
+// so only the larger requirement contributes to the live memory footprint.
 size_t gpu_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
                     int weighted,size_t budget)
 {
@@ -83,6 +83,7 @@ size_t gpu_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     size_t bytes=sizeof(float)*(m*n*p+(3+weighted)*a*b*c)
                  +2*sizeof(cufftComplex)*(a/2+1)*b*c+sizeof(double);
     if(bytes>budget) return bytes;
+    size_t peak=0;
     const cufftType types[]={CUFFT_R2C,CUFFT_C2R};
     for(auto type:types){
         cufftHandle plan;
@@ -93,9 +94,30 @@ size_t gpu_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
             status=cufftMakePlan3d(plan,c,b,a,type,&scratch);
         FFT(cufftDestroy(plan));
         if(status!=CUFFT_SUCCESS || scratch>SIZE_MAX-bytes) return SIZE_MAX;
-        bytes+=scratch;
+        if(scratch>peak) peak=scratch;
     }
-    return bytes;
+    return bytes+peak;
+}
+
+// Execution is serialized on one default stream. Concurrent transforms
+// would need separate work areas. The caller owns even partially built
+// handles so an unsuccessful optimizer trial can clean up and continue.
+static bool plan_pair(cufftHandle &f,cufftHandle &r,void *&area,
+                      int z,int y,int x,FILE *log)
+{
+    size_t fw=0,inv=0;
+    if(cufftCreate(&f)!=CUFFT_SUCCESS || cufftCreate(&r)!=CUFFT_SUCCESS ||
+       cufftSetAutoAllocation(f,0)!=CUFFT_SUCCESS ||
+       cufftSetAutoAllocation(r,0)!=CUFFT_SUCCESS ||
+       cufftMakePlan3d(f,z,y,x,CUFFT_R2C,&fw)!=CUFFT_SUCCESS ||
+       cufftMakePlan3d(r,z,y,x,CUFFT_C2R,&inv)!=CUFFT_SUCCESS) return false;
+    const size_t need=fw>inv?fw:inv;
+    if(need && (cudaMalloc(&area,need)!=cudaSuccess ||
+                cufftSetWorkArea(f,area)!=CUFFT_SUCCESS ||
+                cufftSetWorkArea(r,area)!=CUFFT_SUCCESS)) return false;
+    if(log) fprintf(log,"Shared cuFFT workspace: %zu bytes (forward %zu, inverse %zu)\n",
+                    need,fw,inv);
+    return true;
 }
 
 template<class T> static void alloc(T *&dst,size_t n,const void *src=nullptr)
@@ -110,6 +132,7 @@ struct dw_gpu_plans {
     cufftComplex *psf;
     dw_psf_key key;
     dw_gpu *tile;
+    void *scratch=nullptr; // Owned by the pair, not by individual tiles.
 };
 
 static void free_tile(dw_gpu *g);
@@ -135,6 +158,7 @@ void gpu_release_plans(dw_gpu_plans **slot)
     free_tile(p->tile);
     FFT(cufftDestroy(p->forward));
     FFT(cufftDestroy(p->inverse));
+    if(p->scratch) CUDA(cudaFree(p->scratch));
     CUDA(cudaFree(p->psf));
     delete[] p->key.data;
     if(device!=p->device) CUDA(cudaSetDevice(device));
@@ -183,8 +207,8 @@ static double pair_ms(grid d)
     cufftComplex *freq=nullptr;
     double ms=0;
     size_t bytes=d.volume()*sizeof(float);
-    if(cufftPlan3d(&f,d.z,d.y,d.x,CUFFT_R2C)==CUFFT_SUCCESS &&
-       cufftPlan3d(&r,d.z,d.y,d.x,CUFFT_C2R)==CUFFT_SUCCESS &&
+    void *area=nullptr;
+    if(plan_pair(f,r,area,d.z,d.y,d.x,nullptr) &&
        cudaMalloc(&real,bytes)==cudaSuccess &&
        cudaMalloc(&freq,sizeof(*freq)*size_t(d.x/2+1)*d.y*d.z)==cudaSuccess &&
        cudaMemset(real,0,bytes)==cudaSuccess){
@@ -204,6 +228,7 @@ static double pair_ms(grid d)
     if(real) cudaFree(real);
     if(r) cufftDestroy(r);
     if(f) cufftDestroy(f);
+    if(area) cudaFree(area);
     if(!ms) (void)cudaGetLastError();
     return ms;
 }
@@ -283,14 +308,21 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     CUDA(cudaGetDeviceProperties(&prop,device));
     fprintf(stderr,"SHB CUDA/cuFFT: %s\n",prop.name);
     // Deconwolf stores X contiguously. cuFFT reduces the last dimension.
-    // Only retain one pair: the VRAM planner budgets one pair of work areas.
+    // Retain one pair: the VRAM planner budgets one shared work area.
     auto plans=*slot;
     bool reuse=plans && plans->device==device && plans->a==a && plans->b==b && plans->c==c;
     if(!reuse){
         gpu_release_plans(slot);
         plans=new dw_gpu_plans{device,int(a),int(b),int(c),0,0,nullptr,{},nullptr};
-        FFT(cufftPlan3d(&plans->forward,c,b,a,CUFFT_R2C));
-        FFT(cufftPlan3d(&plans->inverse,c,b,a,CUFFT_C2R));
+        if(!plan_pair(plans->forward,plans->inverse,plans->scratch,c,b,a,log)){
+            fprintf(stderr,"CUDA: cannot create shared cuFFT plans for %dx%dx%d\n",
+                    int(a),int(b),int(c));
+            if(plans->forward) cufftDestroy(plans->forward);
+            if(plans->inverse) cufftDestroy(plans->inverse);
+            if(plans->scratch) cudaFree(plans->scratch);
+            delete plans;
+            exit(EXIT_FAILURE);
+        }
         *slot=plans;
     }
     // A single workspace is borrowed by serial tiles. A padded shape match
