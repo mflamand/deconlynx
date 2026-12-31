@@ -78,10 +78,10 @@ static void edge(dw_profile *p,int i)
     if(p) CUDA(cudaEventRecord(p->edge[i],0));
 }
 
-void gpu_profile_end(dw_profile *p)
+void gpu_profile_end(dw_profile *p,int readback)
 {
     if(!p) return;
-    gpu_profile_mark(p,"readback");
+    if(readback) gpu_profile_mark(p,"readback");
     fprintf(p->log,"PROFILE steps %d\n",p->steps);
     // GPU times are a breakdown of host iterations, not additional time.
     fprintf(p->log,"PROFILE gpu forward %.6f\nPROFILE gpu inverse %.6f\n"
@@ -191,6 +191,115 @@ struct dw_gpu_plans {
     dw_gpu *tile;
     void *scratch=nullptr; // Owned by the pair, not by individual tiles.
 };
+
+// Assembly lives across plan changes. One extra XY plane suffices because
+// tiling_create splits X and Y only; every tile spans the entire Z stack.
+struct dw_assembly {
+    float *volume,*sum;
+    size_t width,plane,count;
+};
+
+dw_assembly *gpu_assembly_new(int64_t m,int64_t n,int64_t p,size_t headroom,FILE *log)
+{
+    if(m<1 || n<1 || p<1 || m>INT_MAX/n ||
+       size_t(p)>=headroom/sizeof(float)/size_t(m*n)) return nullptr;
+    size_t plane=size_t(m*n),count=plane*p,bytes=(count+plane)*sizeof(float);
+    auto a=new dw_assembly{nullptr,nullptr,size_t(m),plane,count};
+    // Make one optional allocation before processing any tiles. A failed
+    // reservation must not discard partial output or poison later checks.
+    cudaError_t status=cudaMalloc(&a->volume,bytes);
+    if(status!=cudaSuccess){
+        if(status!=cudaErrorMemoryAllocation) CUDA(status);
+        (void)cudaGetLastError();
+        delete a;
+        return nullptr;
+    }
+    a->sum=a->volume+count;
+    CUDA(cudaMemset(a->volume,0,bytes));
+    fprintf(log,"CUDA assembly allocation: %zu bytes including XY weights\n",bytes);
+    return a;
+}
+
+struct roi {
+    int4 x,y;
+    int w,h;
+};
+static roi region(const int64_t *pos,const int64_t *ext)
+{
+    return {make_int4(ext[0],pos[0],pos[1],ext[1]),
+            make_int4(ext[2],pos[2],pos[3],ext[3]),
+            int(ext[1]-ext[0]+1),int(ext[3]-ext[2]+1)};
+}
+
+// Match tiling.c:getWeight1d, including its asymmetric floating-point
+// evaluation of the two ramps. Only points in the extended tile are visited.
+__device__ static float ramp(int4 r,int x)
+{
+    if(x<r.y) return (float(x)-r.x+1.f)/(float(r.y)-r.x+1.f);
+    if(x>r.z) return 1.f-(float(x)-r.z)/(float(r.w)-r.z+1.f);
+    return 1.f;
+}
+
+template<bool weights> __global__ void blend(dw_assembly a,roi r,const float *src,
+                                             int pitch,int height,float offset,int count)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count) return;
+    int u=i%r.w,v=(i/r.w)%r.h,x=r.x.x+u,y=r.y.x+v;
+    size_t xy=x+a.width*y;
+    float w=fminf(ramp(r.x,x),ramp(r.y,y));
+    // Kernels are issued serially in the original tile order. Each thread
+    // owns one output voxel, so overlapping tiles require no atomics.
+    if(weights){ a.sum[xy]+=w; return; }
+    int z=i/(r.w*r.h);
+    float value=src[u+pitch*(v+height*z)];
+    if(offset>0){
+        value-=offset;
+        if(value<0) value=0;
+    }
+    size_t j=xy+z*a.plane;
+    // Do not contract the host's separate multiply/add into an FMA.
+    a.volume[j]=__fadd_rn(a.volume[j],__fmul_rn(w/a.sum[xy],value));
+}
+
+void gpu_assembly_weights(dw_assembly *a,const int64_t *pos,const int64_t *ext)
+{
+    roi r=region(pos,ext);
+    blend<true><<<blocks(r.w*r.h),threads>>>(*a,r,nullptr,0,0,0,r.w*r.h);
+    CUDA(cudaGetLastError());
+}
+
+void gpu_assembly_add(dw_assembly *a,const dw_gpu_plans *plans,const int64_t *pos,
+                      const int64_t *ext,float offset,int previous,int profile)
+{
+    auto g=plans->tile;
+    roi r=region(pos,ext);
+    int count=g->m*g->n*g->p;
+    blend<false><<<blocks(count),threads>>>(*a,r,previous?g->prev:g->x,
+                                          g->a,g->b,offset,count);
+    CUDA(cudaGetLastError());
+    if(profile) CUDA(cudaStreamSynchronize(0));
+}
+
+void gpu_assembly_finish(dw_assembly *a,const char *path)
+{
+    // Stream the finished volume once into the existing TIFF/NPY pipeline.
+    // Bounded staging avoids a second full-volume allocation in system RAM.
+    FILE *f=fopen(path,"wb");
+    const size_t chunk=4*1024*1024;
+    float *buf=new float[chunk];
+    if(!f){ perror(path); exit(EXIT_FAILURE); }
+    for(size_t i=0;i<a->count;i+=chunk){
+        size_t n=a->count-i;
+        if(n>chunk) n=chunk;
+        CUDA(cudaMemcpy(buf,a->volume+i,n*sizeof(float),cudaMemcpyDeviceToHost));
+        if(fwrite(buf,sizeof(float),n,f)!=n){ perror(path); exit(EXIT_FAILURE); }
+    }
+    if(fclose(f)){ perror(path); exit(EXIT_FAILURE); }
+    delete[] buf;
+    CUDA(cudaFree(a->volume));
+    delete a;
+}
 
 static void free_tile(dw_gpu *g);
 

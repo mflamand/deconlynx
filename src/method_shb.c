@@ -471,7 +471,13 @@ float * deconvolve_shb(float * restrict im,
            the just-completed update; the CPU comparison must use N+1. */
         // Preserve full diagnostic volumes and a control path for comparing
         // the old CPU crop. Otherwise download only the unpadded tile.
-        if(s->fulldump || getenv("DW_DISABLE_CUDA_CROP"))
+        if(s->cuda_assembly)
+        {
+            // The caller consumes the selected GPU iterate before the next
+            // tile can recycle the workspace. No intermediate host tile.
+            fprintf(s->log,"CUDA final readback: resident tile\n");
+        }
+        else if(s->fulldump || getenv("DW_DISABLE_CUDA_CROP"))
         {
             if(!x) x = fim_malloc(wMNP*sizeof(float));
             gpu_read(gpu,x,!s->cuda_latest);
@@ -484,7 +490,7 @@ float * deconvolve_shb(float * restrict im,
             gpu_read_cropped(gpu,out,!s->cuda_latest);
             fprintf(s->log,"CUDA final readback: cropped %zu bytes\n",bytes);
         }
-        gpu_profile_end(profile);
+        gpu_profile_end(profile,!s->cuda_assembly);
         /* The run owns this workspace until a shape change or final cleanup. */
     }
 #endif
@@ -517,7 +523,7 @@ float * deconvolve_shb(float * restrict im,
         fim_tiff_write(ftif, "fulldump.tif", x, NULL, wM, wN, wP);
     }
 
-    if(!out) out = fim_subregion(x, wM, wN, wP, M, N, P);
+    if(!out && !s->cuda_assembly) out = fim_subregion(x, wM, wN, wP, M, N, P);
 
     if(x != NULL)
     {

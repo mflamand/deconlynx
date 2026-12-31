@@ -9,9 +9,15 @@ typedef struct dw_gpu dw_gpu;
 typedef struct dw_profile dw_profile;
 dw_profile *gpu_profile_begin(FILE *);
 void gpu_profile_mark(dw_profile *,const char *);
-void gpu_profile_end(dw_profile *);
+void gpu_profile_end(dw_profile *,int readback);
 int gpu_probe(void);
 typedef struct dw_gpu_plans dw_gpu_plans;
+typedef struct dw_assembly dw_assembly;
+dw_assembly *gpu_assembly_new(int64_t,int64_t,int64_t,size_t,FILE *);
+void gpu_assembly_weights(dw_assembly *,const int64_t *,const int64_t *);
+void gpu_assembly_add(dw_assembly *,const dw_gpu_plans *,const int64_t *,const int64_t *,
+                      float offset,int previous,int profile);
+void gpu_assembly_finish(dw_assembly *,const char *);
 typedef struct dw_fft_choices dw_fft_choices;
 void gpu_free_choices(dw_fft_choices **);
 void gpu_fft_image(dw_fft_choices **,int64_t,int64_t,int64_t,int);

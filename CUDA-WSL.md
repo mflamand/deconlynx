@@ -188,9 +188,35 @@ Look for `SHB initialization: CUDA flat` in the log. Set
 then unset it for normal use. The identity and low-pass starts always use
 the host path. PSF preparation is controlled independently.
 
+## GPU-resident tile assembly
+
+Tiled CUDA SHB tries to keep the output on the device. Before any tile is
+processed it checks the largest selected tile workspace, including cuFFT
+scratch, and keeps the normal 15% reserve. The accumulator and one XY
+normalization plane require `4 * M * N * (P + 1)` additional bytes. This
+check does not select a smaller FFT or change the number of tiles to make
+the accumulator fit. For a 2304 x 2304 x 50 stack it adds 1,082,916,864 bytes.
+
+The GPU reads the unpadded region of the chosen iterate, corrects positive
+offsets and blends overlaps in the original tile order. No host result
+tile is needed. The completed volume is downloaded in bounded chunks to the
+existing raw output file for TIFF or NPY conversion. Input extraction is
+unchanged. The log reports `CUDA tile assembly: resident` or `disk`.
+
+When the extra space is unavailable, or for zero iterations, one-tile
+debugging, full dumps and the padded readback control, the original disk
+path remains available. Set `DW_DISABLE_CUDA_ASSEMBLY=1` to force it for
+comparison. CPU and OpenCL do not use the accumulator.
+
+With `--cuda-profile`, `target_init` includes assembly preflight, and
+`assemble` measures each blend. Count `assembly_flush` once per image for
+the final download and raw write. The accumulator is reported separately
+from the per-tile memory counters. To compare with disk, include its
+per-tile `readback` and `assemble` times, not just the blend time.
+
 ## Cropped CUDA output
 
-After the last SHB update, CUDA copies the original image or tile extent
+For untiled runs or disk assembly, CUDA copies the original image or tile extent
 from the low corner of the selected iterate directly into the output array.
 The copy uses the padded row and slice strides on the GPU and compact
 strides on the host. If X and Y are unpadded, a single contiguous copy

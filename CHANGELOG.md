@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### GPU-resident tile assembly
+
+- Blend CUDA SHB tiles directly from device iterates into an output volume
+  using an XY weight map. Keep the existing disk path when the workspace
+  and output cannot fit together or `DW_DISABLE_CUDA_ASSEMBLY=1` is set.
+- Record GPU phase timings and host tile costs with `--cuda-profile`.
+
 ### Cropped CUDA output
 
 - Download only the original image or tile extent after SHB iterations.

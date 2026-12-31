@@ -378,6 +378,7 @@ dw_opts * dw_opts_new(void)
     s->tiling_padding = 20;
     s->cuda_latest = 0;
     s->cuda_profile = 0;
+    s->cuda_assembly = NULL;
     s->method = DW_METHOD_SHB;
     s->fun = deconvolve_shb;
     s->iterdump = 0;
@@ -2110,6 +2111,57 @@ static void profile_host(dw_opts *s, struct timespec *start, const char *phase)
     *start=now;
 }
 
+#ifdef DW_CUDA
+static i64 expanded_dim(i64,i64,int);
+
+// Preserve the selected FFTs: budget the accumulator only from space left
+// after the largest actual tile, including cuFFT scratch and 15% reserve.
+static dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i64 pN,i64 pP)
+{
+    if(s->nIter==0 || s->fulldump || s->onetile || getenv("DW_DISABLE_CUDA_CROP") ||
+       getenv("DW_DISABLE_CUDA_ASSEMBLY")) return NULL;
+    size_t avail=gpu_free_bytes(),budget=avail-avail*15/100,peak=0;
+    i64 shapes[32][2];
+    int count=0,bq=s->borderQuality;
+    for(int i=0;i<T->nTiles;i++){
+        tile *t=T->tiles[i];
+        i64 m=t->xsize[0],n=t->xsize[1],p=T->P;
+        if(t->xpos[4]!=0 || t->xsize[2]!=p) return NULL;
+        int seen=0;
+        for(int j=0;j<count;j++)
+            if(shapes[j][0]==m && shapes[j][1]==n) seen=1;
+        if(seen) continue;
+        if(count==32) return NULL;
+        shapes[count][0]=m; shapes[count++][1]=n;
+        i64 u=pM,v=pN,w=pP;
+        dw_opts quiet=*s;
+        quiet.verbosity=0;
+        float *copy=fim_copy(psf,u*v*w);
+        fim_normalize_sum1(copy,u,v,w);
+        copy=psf_autocrop(copy,&u,&v,&w,m,n,p,&quiet);
+        fim_free(copy);
+        i64 a=expanded_dim(m,u,bq),b=expanded_dim(n,v,bq),c=expanded_dim(p,w,bq);
+        size_t need;
+        if(s->cuda_fft_auto && bq>0){
+            double ms=0;
+            need=gpu_choose_grid(&s->cuda_choices,&s->cuda_plans,m,n,p,&a,&b,&c,
+                                 bq,budget,&ms,s->log);
+            if(ms<=0) return NULL;
+        } else {
+            need=gpu_required(m,n,p,a,b,c,bq>0,budget);
+        }
+        if(need>=budget) return NULL;
+        if(need>peak) peak=need;
+    }
+    dw_assembly *acc=gpu_assembly_new(T->M,T->N,T->P,budget-peak,s->log);
+    if(acc){
+        for(int i=0;i<T->nTiles;i++)
+            gpu_assembly_weights(acc,T->tiles[i]->pos,T->tiles[i]->xpos);
+    }
+    return acc;
+}
+#endif
+
 static int
 deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
                  const float * restrict psf, const int64_t pM, const int64_t pN, const int64_t pP,
@@ -2176,7 +2228,14 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
     }
     struct timespec stamp;
     profile_host(s,&stamp,NULL);
-    fsetzeros(raw_target, (size_t) M* (size_t) N* (size_t) P*sizeof(float));
+#ifdef DW_CUDA
+    if(s->method==DW_METHOD_SHBCUDA){
+        s->cuda_assembly=try_assembly(s,T,psf,pM,pN,pP);
+        fprintf(s->log,"CUDA tile assembly: %s\n",s->cuda_assembly?"resident":"disk");
+    }
+#endif
+    if(!s->cuda_assembly)
+        fsetzeros(raw_target, (size_t) M* (size_t) N* (size_t) P*sizeof(float));
     profile_host(s,&stamp,"target_init");
 
     if(s->verbosity > 0)
@@ -2257,6 +2316,17 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
                                     tpsf, tpM, tpN, tpP, // psf and size
                                     s);
         fim_free(im_tile);
+#ifdef DW_CUDA
+        if(s->cuda_assembly){
+            // Consume the padded iterate in place before the next tile
+            // changes plans. Offset correction and clipping happen on CUDA.
+            profile_host(s,&stamp,NULL);
+            gpu_assembly_add(s->cuda_assembly,s->cuda_plans,T->tiles[tt]->pos,
+                             T->tiles[tt]->xpos,s->offset,!s->cuda_latest,s->cuda_profile);
+            profile_host(s,&stamp,"assemble");
+            continue;
+        }
+#endif
         if(s->offset > 0)
         {
             fim_add_scalar(dw_im_tile, tileM*tileN*tileP, -s->offset);
@@ -2272,6 +2342,14 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
         fim_free(dw_im_tile);
         // free(tpsf);
     }
+#ifdef DW_CUDA
+    if(s->cuda_assembly){
+        profile_host(s,&stamp,NULL);
+        gpu_assembly_finish(s->cuda_assembly,raw_target);
+        s->cuda_assembly=NULL;
+        profile_host(s,&stamp,"assembly_flush");
+    }
+#endif
     tiling_free(T);
     profile_host(s,&stamp,NULL);
     free(T);

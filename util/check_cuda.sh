@@ -3,6 +3,7 @@ set -euo pipefail
 unset DW_DISABLE_PSF_CACHE DW_DISABLE_TILE_CACHE DW_DISABLE_WEIGHT_CACHE
 unset DW_DISABLE_CUDA DW_DISABLE_OPENCL DW_DISABLE_CUDA_PSF DW_DISABLE_CUDA_INIT
 unset DW_DISABLE_CUDA_CROP
+unset DW_DISABLE_CUDA_ASSEMBLY
 gpu=$(realpath "$1")
 cpu=$(realpath "${2:-$1}")
 tmp=$(mktemp -d)
@@ -94,7 +95,12 @@ END { if (!areas || areas != plans) exit 1 }' tiled_gpu.tif.log.txt
 test "$(grep -c 'boundary weights: CUDA' tiled_gpu.tif.log.txt)" -eq 4
 test "$(grep -c 'PSF cache: hit' tiled_gpu.tif.log.txt)" -eq 2
 test "$(grep -c '^SHB initialization: CUDA flat' tiled_gpu.tif.log.txt)" -eq 4
-test "$(grep -c '^CUDA final readback: cropped ' tiled_gpu.tif.log.txt)" -eq 4
+grep -q '^CUDA tile assembly: resident' tiled_gpu.tif.log.txt
+test "$(grep -c '^CUDA final readback: resident tile' tiled_gpu.tif.log.txt)" -eq 4
+DW_DISABLE_CUDA_ASSEMBLY=1 "$gpu" --method shbcuda --out disk.tif "${args[@]}"
+grep -q '^CUDA tile assembly: disk' disk.tif.log.txt
+test "$(grep -c '^CUDA final readback: cropped ' disk.tif.log.txt)" -eq 4
+./check disk.tif tiled_gpu.tif | grep -Fx 'relative L2: 0'
 DW_DISABLE_CUDA_CROP=1 "$gpu" --method shbcuda --out tiled_padded.tif "${args[@]}"
 ./check tiled_padded.tif tiled_gpu.tif | grep -Fx 'relative L2: 0'
 DW_DISABLE_CUDA_INIT=1 "$gpu" --method shbcuda --out tiled_host_init.tif "${args[@]}"
@@ -104,7 +110,8 @@ test "$(grep -c '^PSF transform: cuFFT' tiled_gpu.tif.log.txt)" -eq 2
 # winner: trial timing varies by device and padding changes the SHB domain.
 "$gpu" --method shbcuda --cuda-fft-auto --out tuned.tif "${args[@]}"
 test "$(grep -c '^CUDA FFT selected:' tuned.tif.log.txt)" -eq 2
-test "$(grep -c '^CUDA FFT cache hit:' tuned.tif.log.txt)" -eq 2
+# The assembly preflight now chooses each shape before the first iteration.
+test "$(grep -c '^CUDA FFT cache hit:' tuned.tif.log.txt)" -eq 4
 test "$(grep -c '^CUDA FFT trial:' tuned.tif.log.txt)" -ge 4
 ./check tuned.tif tuned.tif # Validate shape, finite pixels and nonzero norm.
 # Explicit tiling must not enter layout search or change BQ1 depth.
@@ -146,6 +153,8 @@ test "$(grep -c 'Tile buffers: reused; weight cache: miss' fresh.tif.log.txt)" -
 for q in 0 2; do
     args=(--method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq "$q" --tilesize 40 --tilepad 5 image.tif psf.tif)
     "$gpu" --out "reuse$q.tif" "${args[@]}"
+    DW_DISABLE_CUDA_ASSEMBLY=1 "$gpu" --out "disk$q.tif" "${args[@]}"
+    ./check "reuse$q.tif" "disk$q.tif" | grep -Fx 'relative L2: 0'
     DW_DISABLE_TILE_CACHE=1 "$gpu" --out "new$q.tif" "${args[@]}"
     test "$(grep -c 'Tile buffers: reused' "reuse$q.tif.log.txt")" -eq 2
     test "$(grep -c 'Tile buffers: allocated' "new$q.tif.log.txt")" -eq 4
