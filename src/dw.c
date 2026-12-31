@@ -377,6 +377,7 @@ dw_opts * dw_opts_new(void)
     s->tiling_maxSize = -1;
     s->tiling_padding = 20;
     s->cuda_latest = 0;
+    s->cuda_profile = 0;
     s->method = DW_METHOD_SHB;
     s->fun = deconvolve_shb;
     s->iterdump = 0;
@@ -1010,6 +1011,7 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
     struct option longopts[] = {
 #ifdef DW_CUDA
         { "cuda-latest",no_argument, NULL, 1001 },
+        { "cuda-profile",no_argument, NULL, 1003 },
         { "cuda-fft-auto",no_argument, NULL, 1002 },
 #endif
         { "no-inplace",no_argument,       NULL, '1' },
@@ -1076,6 +1078,9 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
         switch(ch) {
         case 1001:
             s->cuda_latest=1;
+            break;
+        case 1003:
+            s->cuda_profile=1;
             break;
         case 1002:
             s->cuda_fft_auto=1;
@@ -1684,6 +1689,7 @@ void dw_usage(__attribute__((unused)) const int argc, char ** argv, const dw_opt
            "Run unit tests\n");
 #ifdef DW_CUDA
     printf("  --cuda-latest\n\tSave the latest update with shbcuda or --gpu, including fallback.\n");
+    printf("  --cuda-profile\n\tLog host phases and CUDA event timings when using CUDA.\n");
     printf("  --cuda-fft-auto\n\tCompare VRAM-safe CUDA grids and tile layouts (bq 1/2); results may change.\n");
 #endif
     printf("  --tilesize N\n\t"
@@ -2094,6 +2100,16 @@ float * psf_autocrop(float * psf, int64_t * pM, int64_t * pN, int64_t * pP,  // 
 }
 
 
+// File I/O and tiling are host work, outside the CUDA event timeline.
+static void profile_host(dw_opts *s, struct timespec *start, const char *phase)
+{
+    if(!s->cuda_profile || s->method!=DW_METHOD_SHBCUDA) return;
+    struct timespec now;
+    dw_gettime(&now);
+    if(phase) fprintf(s->log,"PROFILE host %s %.6f\n",phase,timespec_diff(&now,start));
+    *start=now;
+}
+
 static int
 deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
                  const float * restrict psf, const int64_t pM, const int64_t pN, const int64_t pP,
@@ -2158,7 +2174,10 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
     {
         printf("Initializing %s to 0\n", raw_target); fflush(stdout);
     }
+    struct timespec stamp;
+    profile_host(s,&stamp,NULL);
     fsetzeros(raw_target, (size_t) M* (size_t) N* (size_t) P*sizeof(float));
+    profile_host(s,&stamp,"target_init");
 
     if(s->verbosity > 0)
     {
@@ -2166,6 +2185,7 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
     }
 
     fim_to_raw(s->imFile, raw_source);
+    profile_host(s,&stamp,"input");
 
     if(s->verbosity > 10){
         printf("Writing to imdump.tif\n");
@@ -2202,7 +2222,9 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
         //    tictoc
         //   tic
         //float * im_tile = tiling_get_tile_tiff(T, tt, s->imFile);
+        profile_host(s,&stamp,NULL);
         float * im_tile = tiling_get_tile_raw(T, tt, raw_source);
+        profile_host(s,&stamp,"extract");
         //    toc(tiling_get_tile_tiff)
 
         int64_t tileM = T->tiles[tt]->xsize[0];
@@ -2244,11 +2266,14 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
         {
             printf("Saving tile to disk\n");
         }
+        profile_host(s,&stamp,NULL);
         tiling_put_tile_raw(T, tt, raw_target, dw_im_tile);
+        profile_host(s,&stamp,"assemble");
         fim_free(dw_im_tile);
         // free(tpsf);
     }
     tiling_free(T);
+    profile_host(s,&stamp,NULL);
     free(T);
 
     if(s->verbosity > 2)
@@ -2300,6 +2325,7 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
     {
         printf("conversion done\n");
     }
+    profile_host(s,&stamp,"output");
 
     if(s->verbosity < 5)
     {
@@ -2824,6 +2850,9 @@ int dw_run(dw_opts * s)
     struct timespec tstart, tend;
     dw_gettime(&tstart);
     dcw_init_log(s);
+    struct timespec profile_stamp;
+    if(s->cuda_profile && s->method!=DW_METHOD_SHBCUDA)
+        fprintf(s->log,"CUDA profile skipped: non-CUDA backend\n");
     if(s->cuda_latest){
         if(s->method!=DW_METHOD_SHBCUDA && !s->auto_gpu){
             fprintf(stderr,"--cuda-latest requires --method shbcuda or --gpu\n");
@@ -2882,7 +2911,9 @@ int dw_run(dw_opts * s)
         gpu_fft_image(&s->cuda_choices,M,N,P,s->tiling_padding);
     if(automatic && s->zcrop<=0 && s->auto_zcrop<=0){
         psf=prepare_psf(s,M,N,P,&pM,&pN,&pP);
+        profile_host(s,&profile_stamp,NULL);
         s->tiling_maxSize=cuda_layout(s,M,N,P,psf,pM,pN,pP);
+        profile_host(s,&profile_stamp,"layout");
     }
 #endif
     if(s->tiling_maxSize > 0 && (M > s->tiling_maxSize || N > s->tiling_maxSize))
@@ -2902,7 +2933,9 @@ int dw_run(dw_opts * s)
                 printf("Reading %s\n", s->imFile);
             }
 
+            profile_host(s,&profile_stamp,NULL);
             im = fim_imread(s->imFile, T, &M, &N, &P, s->verbosity);
+            profile_host(s,&profile_stamp,"input");
             if(im == NULL)
             {
                 fprintf(stderr, "Failed to open %s\n", s->imFile);
@@ -3043,7 +3076,11 @@ int dw_run(dw_opts * s)
     if(!psf) psf=prepare_psf(s,M,N,P,&pM,&pN,&pP);
 #ifdef DW_CUDA
     if(automatic && (s->zcrop>0 || s->auto_zcrop>0))
+    {
+        profile_host(s,&profile_stamp,NULL);
         cuda_layout(s,M,N,P,psf,pM,pN,pP);
+        profile_host(s,&profile_stamp,"layout");
+    }
 #endif
 
 
@@ -3109,6 +3146,7 @@ int dw_run(dw_opts * s)
 
         if(out != NULL && s->outFile != NULL)
         {
+            profile_host(s,&profile_stamp,NULL);
             double nZeros = get_nbg(out, M*N*P, s->bg);
             fprintf(s->log, "%f%% pixels at bg level in the output image.\n", 100*nZeros/(M*N*P));
             if(s->verbosity > 1)
@@ -3145,6 +3183,7 @@ int dw_run(dw_opts * s)
                     fim_imwrite_u16(s->outFile, out, T, M, N, P, s->scaling);
                 }
             }
+            profile_host(s,&profile_stamp,"output");
         }
 
         if(s->write_result_to_buffer == 1 && out != NULL)

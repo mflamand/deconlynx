@@ -345,10 +345,12 @@ float * deconvolve_shb(float * restrict im,
     dw_iterator_t * it = dw_iterator_new(s);
 #ifdef DW_CUDA
     dw_gpu *gpu = NULL;
+    dw_profile *profile = NULL;
     if(s->method == DW_METHOD_SHBCUDA)
     {
+        if(s->cuda_profile) profile=gpu_profile_begin(s->log);
         gpu = gpu_start(M,N,P,wM,wN,wP,im,x,flat_value,s->borderQuality > 0,cK,
-                        key,hit,&s->cuda_plans,s->log);
+                        key,hit,&s->cuda_plans,s->log,profile);
         // Diagnostics read back the current estimate during iteration.
         // Normal CUDA output needs no padded host buffer.
         if(device_flat && (s->iterdump > 0 || s->tsv))
@@ -396,7 +398,7 @@ float * deconvolve_shb(float * restrict im,
 #ifdef DW_CUDA
         if(gpu)
         {
-            double err = gpu_step(gpu,alpha,s->bg,s->positivity,s->metric == DW_METRIC_IDIV);
+            double err = gpu_step(gpu,alpha,s->bg,s->positivity,s->metric == DW_METRIC_IDIV,profile);
             dw_iterator_set_error(it,err);
             dw_iterator_show(it,s);
             if(s->tsv)
@@ -464,6 +466,7 @@ float * deconvolve_shb(float * restrict im,
 #ifdef DW_CUDA
     if(gpu)
     {
+        gpu_profile_mark(profile,"iterations");
         /* Upstream saves the previous iterate. Only --cuda-latest selects
            the just-completed update; the CPU comparison must use N+1. */
         // Preserve full diagnostic volumes and a control path for comparing
@@ -481,6 +484,7 @@ float * deconvolve_shb(float * restrict im,
             gpu_read_cropped(gpu,out,!s->cuda_latest);
             fprintf(s->log,"CUDA final readback: cropped %zu bytes\n",bytes);
         }
+        gpu_profile_end(profile);
         /* The run owns this workspace until a shape change or final cleanup. */
     }
 #endif

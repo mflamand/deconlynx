@@ -6,6 +6,10 @@
 extern "C" {
 #endif
 typedef struct dw_gpu dw_gpu;
+typedef struct dw_profile dw_profile;
+dw_profile *gpu_profile_begin(FILE *);
+void gpu_profile_mark(dw_profile *,const char *);
+void gpu_profile_end(dw_profile *);
 int gpu_probe(void);
 typedef struct dw_gpu_plans dw_gpu_plans;
 typedef struct dw_fft_choices dw_fft_choices;
@@ -25,8 +29,8 @@ size_t gpu_free_bytes(void);
 size_t gpu_required(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int,size_t);
 dw_gpu *gpu_start(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
                   const float *,const float *,float flat_value,int,const void *,dw_psf_key,int psf_hit,
-                  dw_gpu_plans **,FILE *);
-double gpu_step(dw_gpu *,double,float,int,int);
+                  dw_gpu_plans **,FILE *,dw_profile *);
+double gpu_step(dw_gpu *,double,float,int,int,dw_profile *);
 void gpu_read(dw_gpu *,float *,int);
 void gpu_read_cropped(dw_gpu *,float *,int previous);
 #ifdef __cplusplus

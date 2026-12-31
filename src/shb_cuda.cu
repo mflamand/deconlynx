@@ -44,6 +44,55 @@ struct dw_gpu {
 constexpr int threads=256;
 static int blocks(int n) { return 1+(n-1)/threads; }
 
+// One set per tile, outside the device kernel arguments. Events bracket
+// the nine operations on stream zero; the existing blocking error read
+// completes them all, so no extra synchronization is needed per kernel.
+struct dw_profile {
+    FILE *log;
+    std::chrono::steady_clock::time_point start;
+    cudaEvent_t edge[10];
+    double ms[9]{};
+    int steps=0;
+};
+
+dw_profile *gpu_profile_begin(FILE *log)
+{
+    auto p=new dw_profile{};
+    p->log=log;
+    for(auto &e:p->edge) CUDA(cudaEventCreate(&e));
+    p->start=std::chrono::steady_clock::now();
+    return p;
+}
+
+void gpu_profile_mark(dw_profile *p,const char *phase)
+{
+    if(!p) return;
+    auto now=std::chrono::steady_clock::now();
+    fprintf(p->log,"PROFILE host %s %.6f\n",phase,
+            std::chrono::duration<double>(now-p->start).count());
+    p->start=now;
+}
+
+static void edge(dw_profile *p,int i)
+{
+    if(p) CUDA(cudaEventRecord(p->edge[i],0));
+}
+
+void gpu_profile_end(dw_profile *p)
+{
+    if(!p) return;
+    gpu_profile_mark(p,"readback");
+    fprintf(p->log,"PROFILE steps %d\n",p->steps);
+    // GPU times are a breakdown of host iterations, not additional time.
+    fprintf(p->log,"PROFILE gpu forward %.6f\nPROFILE gpu inverse %.6f\n"
+            "PROFILE gpu multiply %.6f\nPROFILE gpu extrapolate %.6f\n"
+            "PROFILE gpu ratio_error %.6f\nPROFILE gpu update %.6f\n",
+            (p->ms[1]+p->ms[5])/1000,(p->ms[3]+p->ms[7])/1000,
+            (p->ms[2]+p->ms[6])/1000,p->ms[0]/1000,p->ms[4]/1000,p->ms[8]/1000);
+    for(auto e:p->edge) CUDA(cudaEventDestroy(e));
+    delete p;
+}
+
 size_t gpu_free_bytes(void)
 {
     size_t available,total;
@@ -522,7 +571,7 @@ __global__ void initialize_flat(float *x,float *prev,int count,float value)
 
 dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
                   const float *image,const float *x,float flat_value,int weighted,const void *psf,
-                  dw_psf_key key,int psf_hit,dw_gpu_plans **slot,FILE *log)
+                  dw_psf_key key,int psf_hit,dw_gpu_plans **slot,FILE *log,dw_profile *profile)
 {
     if(key.m<1 || key.n<1 || key.p<1 || key.m>a || key.n>b || key.p>c){
         fprintf(stderr,"CUDA: PSF does not fit the FFT grid\n");
@@ -555,6 +604,7 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
         }
         *slot=plans;
     }
+    gpu_profile_mark(profile,"plans_release_create");
     // A single workspace is borrowed by serial tiles. A padded shape match
     // alone is insufficient: the support mask uses the unpadded dimensions.
     auto g=plans->tile;
@@ -582,8 +632,11 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
                     reuse ? "reused" : "created",g->a,g->b,g->c,weighted ? "CUDA" : "off");
     if(log) fprintf(log,"Tile buffers: %s; weight cache: %s\n",
                     buffers ? "reused" : "allocated",!weighted ? "off" : weights ? "hit" : "miss");
+    gpu_profile_mark(profile,"buffers");
     // gpu_step swaps the pointers. Reset both regardless of iteration parity.
     CUDA(cudaMemcpy(g->image,image,sizeof(float)*m*n*p,cudaMemcpyHostToDevice));
+    if(profile) CUDA(cudaStreamSynchronize(0));
+    gpu_profile_mark(profile,"upload");
     if(x){
         // Identity, low-pass and the explicit host control supply an array.
         CUDA(cudaMemcpy(g->x,x,sizeof(float)*g->total,cudaMemcpyHostToDevice));
@@ -593,6 +646,8 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
         CUDA(cudaGetLastError());
     }
     if(log) fprintf(log,"SHB initialization: %s\n",x ? "host upload" : "CUDA flat");
+    if(profile) CUDA(cudaStreamSynchronize(0));
+    gpu_profile_mark(profile,"initialize");
     // The spectrum is read-only in multiply(). It shares the plans' lifetime.
     if(!psf_hit){
         size_t count=size_t(key.m)*key.n*key.p;
@@ -614,7 +669,21 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
         exit(EXIT_FAILURE);
     }
     g->psf=plans->psf;
+    if(profile) CUDA(cudaStreamSynchronize(0));
+    gpu_profile_mark(profile,"psf");
     if(weighted && !weights) prepare_weights(*g);
+    if(profile){
+        CUDA(cudaStreamSynchronize(0));
+        gpu_profile_mark(profile,"weights");
+        // Snapshot after setup, not a peak or an exclusive process reading.
+        size_t avail,total;
+        CUDA(cudaMemGetInfo(&avail,&total));
+        size_t bytes=sizeof(float)*(size_t(m)*n*p+size_t(g->total)*(weighted?4:3))
+                    +2*sizeof(cufftComplex)*g->freq+sizeof(double);
+        fprintf(log,"PROFILE memory buffers_bytes %zu free_bytes %zu total_bytes %zu\n",
+                bytes,avail,total);
+        profile->start=std::chrono::steady_clock::now();
+    }
     return g;
 }
 
@@ -665,11 +734,13 @@ __global__ void multiply(dw_gpu g,bool adjoint)
     g.spectrum[i]=make_float2(z.x*h.x-z.y*h.y,z.x*h.y+z.y*h.x);
 }
 
-static void convolve(dw_gpu &g,float *input,bool adjoint)
+static void convolve(dw_gpu &g,float *input,bool adjoint,dw_profile *profile=nullptr)
 {
     FFT(cufftExecR2C(g.forward,input,g.spectrum));
+    edge(profile,adjoint?6:2);
     multiply<<<blocks(g.freq),threads>>>(g,adjoint);
     CUDA(cudaGetLastError());
+    edge(profile,adjoint?7:3);
     FFT(cufftExecC2R(g.inverse,g.spectrum,g.work));
 }
 
@@ -735,23 +806,37 @@ __global__ void update(dw_gpu g,float bg,bool positive)
     g.prev[i]=positive && v<bg ? bg : v;
 }
 
-double gpu_step(dw_gpu *g,double alpha,float bg,int positive,int idiv)
+double gpu_step(dw_gpu *g,double alpha,float bg,int positive,int idiv,dw_profile *profile)
 {
     int grid=blocks(g->total);
+    edge(profile,0);
     extrapolate<<<grid,threads>>>(*g,alpha,bg);
     CUDA(cudaGetLastError());
-    convolve(*g,g->prev,false);
+    edge(profile,1);
+    convolve(*g,g->prev,false,profile);
+    edge(profile,4);
     CUDA(cudaMemset(g->error,0,sizeof(double)));
     ratio<<<grid,threads>>>(*g,idiv);
     CUDA(cudaGetLastError());
-    convolve(*g,g->work,true);
+    edge(profile,5);
+    convolve(*g,g->work,true,profile);
+    edge(profile,8);
     update<<<grid,threads>>>(*g,bg,positive);
     CUDA(cudaGetLastError());
+    edge(profile,9);
     // The update was written to prev. Swap pointers instead of copying an
     // entire 3-D image, leaving both output conventions available to gpu_read.
     std::swap(g->x,g->prev);
     double error;
     CUDA(cudaMemcpy(&error,g->error,sizeof(error),cudaMemcpyDeviceToHost));
+    if(profile){
+        for(int i=0;i<9;i++){
+            float ms;
+            CUDA(cudaEventElapsedTime(&ms,profile->edge[i],profile->edge[i+1]));
+            profile->ms[i]+=ms;
+        }
+        ++profile->steps;
+    }
     return float(error/(g->m*g->n*g->p));
 }
 

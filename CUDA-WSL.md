@@ -25,6 +25,27 @@ bash util/check_cuda.sh ~/dw-build-cuda/deconlynx
 ~/dw-build-cuda/deconlynx --method shbcuda --iter 20 --float --out result.tif image.tif psf.tif
 ```
 
+## Profiling CUDA runs
+
+Add `--cuda-profile` to an existing CUDA command. It does not select a
+backend or change the FFT optimizer. CPU and OpenCL skip profiling.
+For example:
+
+```bash
+deconlynx --gpu --cuda-profile --cuda-fft-auto --cuda-latest --iter 50 --bq 2 --tilepad 32 --float --out result.tif image.tif psf.tif
+```
+
+In the output log, sum each `PROFILE host` phase in seconds across tiles.
+Use `Took:` for the complete application processing interval, which also
+includes uninstrumented work. The `PROFILE gpu` CUDA event times are **inside**
+the host iterations interval. Forward and inverse each include both
+convolutions per update; ratio_error includes clearing the error scalar.
+PSF and weight FFTs are counted in setup, not iterative FFT times.
+Profiling adds setup synchronization and event overhead; benchmark speed
+with the flag off. `PROFILE memory` shows the tile's explicit device buffers
+(including the PSF, excluding cuFFT workspace), plus device free and total
+bytes sampled after setup. These are not peak VRAM measurements.
+
 ## Runtime selection
 
 Run `deconlynx --gpu --iter 20 --float --out result.tif image.tif psf.tif` to try

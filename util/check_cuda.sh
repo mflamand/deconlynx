@@ -52,6 +52,13 @@ grep -q '^PSF transform: FFTW' tie_host.tif.log.txt
 # Upstream returns the preceding update; compare like with like.
 "$gpu" --method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 --out latest.tif image.tif psf.tif
 ./check cpu2.tif latest.tif
+# Profiling must not change the selected iterate or leak into normal logs.
+! grep -q '^PROFILE ' latest.tif.log.txt || exit 1
+"$gpu" --method shbcuda --cuda-profile --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 --out profiled.tif image.tif psf.tif
+grep -q '^PROFILE steps 11$' profiled.tif.log.txt
+grep -q '^PROFILE gpu forward ' profiled.tif.log.txt
+grep -q '^PROFILE host readback ' profiled.tif.log.txt
+./check latest.tif profiled.tif
 # Full diagnostics must still expose the padded grid and the same final ROI.
 "$gpu" --method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 --fulldump --out dump.tif image.tif psf.tif
 test -s fulldump.tif

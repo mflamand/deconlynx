@@ -135,6 +135,7 @@ struct _dw_opts{
     int tiling_maxSize;
     int tiling_padding;
     int cuda_latest;
+    int cuda_profile;
     int cuda_fft_auto;
     size_t cuda_layout_budget; /* Nonzero only during a jointly planned job. */
     struct dw_fft_choices *cuda_choices; /* Timing results only, no GPU allocations. */
