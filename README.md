@@ -5,6 +5,40 @@ This experimental `cuda-wsl` branch adds NVIDIA CUDA support and automatic
 backend selection. See the [build and validation guide](CUDA-WSL.md) for
 WSL2 and native Windows. The upstream installers do not include these changes.
 
+## Native Windows build with LLVM 23
+
+The tested Windows x64 build uses LLVM 23.1.7. The
+[Windows manifest](windows/vcpkg.json) pins the vcpkg **registry baseline**
+to `2026.10.16` (`9eec002df1cd109f8f104cd966a763daf9751489`), not the
+version of `vcpkg.exe`. This resolves libpng 1.6.59, FFTW 3.3.11 with
+threads, GSL 2.8 and libtiff 4.7.2. For WSL2, follow the
+[Ubuntu build instructions](CUDA-WSL.md#build-from-this-repository-in-ubuntu) instead.
+
+Install Visual Studio with the x64 C++ tools and Windows SDK, the NVIDIA
+CUDA Toolkit with cuFFT, and Git-based vcpkg with `vcpkg` on PATH.
+Check that `CUDA_PATH` points to the toolkit root. Use an LLVM 23
+installation with Clang resource headers, `bin\clang-cl.exe`,
+`lib\libomp.lib` and `bin\libomp.dll`.
+
+Run these commands in PowerShell from the repository root. Adjust the
+LLVM path and GPU architecture for your system. Separate dependency and
+output directories keep earlier builds intact.
+
+```powershell
+$parent = Split-Path -Parent $PWD.Path
+$env:DW_LLVM_ROOT = Join-Path $parent 'native-win\llvm23'
+$env:DW_TOOLS = Join-Path $parent 'tools-20261016'
+$env:DW_NATIVE_BUILD = Join-Path $PWD.Path 'build\native-llvm23-vcpkg20261016'
+$env:DW_ARCH = 'sm_120'  # RTX PRO 4000 Blackwell; use sm_86 for RTX 3080.
+
+& "$env:DW_LLVM_ROOT\bin\clang-cl.exe" --version
+vcpkg install --triplet x64-windows --x-manifest-root=windows --x-install-root="$env:DW_TOOLS\vcpkg_installed"
+if ($LASTEXITCODE) { throw 'vcpkg install failed' }
+.\windows\build.cmd
+if ($LASTEXITCODE) { throw 'Native build failed' }
+& "$env:DW_NATIVE_BUILD\bin\dw-cuda.exe" --version
+```
+
 ## Automatic GPU selection
 
 Use `--gpu` to let Deconwolf choose a backend for SHB deconvolution.
@@ -14,8 +48,10 @@ Without `--gpu` or an explicit method, Deconwolf runs on the CPU.
 dw --gpu --iter 20 --float --out result.tif image.tif psf.tif
 ```
 
-On Windows, replace `dw` with `.\build\native\bin\dw-cuda.exe` when
-running from the repository root. Replace `image.tif` and `psf.tif` with
+In the PowerShell session above, replace `dw` with
+`& "$env:DW_NATIVE_BUILD\bin\dw-cuda.exe"`. With the default Windows
+build directory, use `.\build\native\bin\dw-cuda.exe` from the repository
+root. Replace `image.tif` and `psf.tif` with
 your image stack and point spread function.
 
 Deconwolf tries the backends included in your build in this order:
