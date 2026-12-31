@@ -29,7 +29,8 @@ On Windows, run the same options with `.\deconlynx.exe` from the build's
 `bin` directory. Existing scripts can keep using `.\dw-cuda.exe`: the
 Windows build creates a byte-identical compatibility copy alongside the
 primary executable. Both names use the same `DW_*` variables and cache
-paths. The version command still reports the underlying Deconwolf version.
+paths. Both names print `DeconLynx (based on Deconwolf 0.4.7)` with
+`--version`. The number identifies the upstream base, not a DeconLynx release.
 
 See the [build and validation guide](CUDA-WSL.md), [change history](CHANGELOG.md)
 and [project credits](AUTHORS.md).

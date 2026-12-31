@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Command-line identity
+
+- The main CLI banner and `--version` now identify DeconLynx and credit
+  Deconwolf 0.4.7 as the upstream base. Log fields and TIFF metadata are unchanged.
+
 ### Native Windows executable
 
 - Renamed the primary Windows executable to `deconlynx.exe`. Each link

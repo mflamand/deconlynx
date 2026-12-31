@@ -52,9 +52,14 @@
 #include "tiling.h"
 #include "sparse_preprocess_cli.h"
 
+/* The generated version number identifies upstream, not a DeconLynx release. */
+static const char cli_identity[] =
+    "DeconLynx (based on Deconwolf " deconwolf_version ")";
+
 static int
 deconwolf_cli_help(int argc, char ** argv)
 {
+    puts(cli_identity);
     printf("usage: %s [--version] <command> [<options>]\n", argv[0]);
     printf("\n");
     printf("main commands\n");
@@ -83,14 +88,15 @@ deconwolf_cli_help(int argc, char ** argv)
     printf("   tif2npy      convert a tif file to a Numpy .npy file\n");
     printf("   npy2tif      convert a Numpy .npy file to a tif file\n");
     printf("\n");
-    printf("Web page: https://www.github.com/elgw/deconwolf/\n");
+    puts("DeconLynx: https://github.com/mflamand/deconlynx");
+    puts("Upstream: https://github.com/elgw/deconwolf");
     return EXIT_SUCCESS;
 }
 
 static int
 deconwolf_cli_version(int argc, char ** argv)
 {
-    printf("deconwolf version %s\n", deconwolf_version);
+    puts(cli_identity);
     return EXIT_SUCCESS;
 }
 
