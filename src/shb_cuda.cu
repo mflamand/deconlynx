@@ -760,6 +760,27 @@ void gpu_read(dw_gpu *g,float *dst,int previous)
     CUDA(cudaMemcpy(dst,previous ? g->prev : g->x,g->total*sizeof(float),cudaMemcpyDeviceToHost));
 }
 
+void gpu_read_cropped(dw_gpu *g,float *dst,int previous)
+{
+    // fim_subregion takes the low corner, not a centered crop. If only Z
+    // is padded the requested planes already form a single contiguous span.
+    float *src=previous ? g->prev : g->x;
+    const size_t width=size_t(g->m)*sizeof(float);
+    if(g->a==g->m && g->b==g->n){
+        CUDA(cudaMemcpy(dst,src,width*g->n*g->p,cudaMemcpyDeviceToHost));
+        return;
+    }
+    // Linear memory on both sides: widths and pitches are bytes. The source
+    // slice stride uses the padded height even though we copy only n rows.
+    const size_t pitch=size_t(g->a)*sizeof(float);
+    cudaMemcpy3DParms copy{};
+    copy.srcPtr=make_cudaPitchedPtr(src,pitch,pitch,g->b);
+    copy.dstPtr=make_cudaPitchedPtr(dst,width,width,g->n);
+    copy.extent=make_cudaExtent(width,g->n,g->p);
+    copy.kind=cudaMemcpyDeviceToHost;
+    CUDA(cudaMemcpy3D(&copy));
+}
+
 static void free_tile(dw_gpu *g)
 {
     if(!g) return;

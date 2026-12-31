@@ -159,13 +159,27 @@ by the padded voxel count using the original rounding. A single CUDA kernel
 fills both the current and previous estimates with that scalar, including
 the padding. This also resets momentum on reused tiles. The GPU buffers
 are the same size as before; the savings are in host allocations and copies.
-The padded host output is allocated only at readback unless iteration dumps
-or TSV diagnostics need it earlier.
+Normal flat-start runs allocate only a compact host result. Iteration dumps
+and TSV diagnostics still use a padded host buffer during processing.
 
 Look for `SHB initialization: CUDA flat` in the log. Set
 `DW_DISABLE_CUDA_INIT=1` to compare with host initialization and upload,
 then unset it for normal use. The identity and low-pass starts always use
 the host path. PSF preparation is controlled independently.
+
+## Cropped CUDA output
+
+After the last SHB update, CUDA copies the original image or tile extent
+from the low corner of the selected iterate directly into the output array.
+The copy uses the padded row and slice strides on the GPU and compact
+strides on the host. If X and Y are unpadded, a single contiguous copy
+suffices. This does not change GPU allocations, tile overlap or blending.
+
+The log reports `CUDA final readback: cropped` and the payload size in
+bytes for each tile. Summing these sizes includes overlapping voxels.
+Set `DW_DISABLE_CUDA_CROP=1` to download the padded result and crop on
+the CPU for comparison. Unset it to restore direct output. `--fulldump`
+always uses the padded route to preserve the full diagnostic image.
 
 ## GPU workspace and boundary weights
 

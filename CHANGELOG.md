@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Cropped CUDA output
+
+- Download only the original image or tile extent after SHB iterations.
+  Full diagnostic dumps and `DW_DISABLE_CUDA_CROP=1` retain the padded
+  transfer and CPU crop. Both output iteration conventions are preserved.
+
 ### CUDA SHB initialization
 
 - Initialize both flat SHB estimates on the GPU from the original scalar

@@ -350,7 +350,7 @@ float * deconvolve_shb(float * restrict im,
         gpu = gpu_start(M,N,P,wM,wN,wP,im,x,flat_value,s->borderQuality > 0,cK,
                         key,hit,&s->cuda_plans,s->log);
         // Diagnostics read back the current estimate during iteration.
-        // Otherwise defer the single host buffer until the final download.
+        // Normal CUDA output needs no padded host buffer.
         if(device_flat && (s->iterdump > 0 || s->tsv))
             x = fim_malloc(wMNP*sizeof(float));
         fim_free(psf);
@@ -460,13 +460,27 @@ float * deconvolve_shb(float * restrict im,
 
     } /* End of main loop */
     dw_iterator_free(it);
+    float *out = NULL;
 #ifdef DW_CUDA
     if(gpu)
     {
         /* Upstream saves the previous iterate. Only --cuda-latest selects
            the just-completed update; the CPU comparison must use N+1. */
-        if(!x) x = fim_malloc(wMNP*sizeof(float));
-        gpu_read(gpu,x,!s->cuda_latest);
+        // Preserve full diagnostic volumes and a control path for comparing
+        // the old CPU crop. Otherwise download only the unpadded tile.
+        if(s->fulldump || getenv("DW_DISABLE_CUDA_CROP"))
+        {
+            if(!x) x = fim_malloc(wMNP*sizeof(float));
+            gpu_read(gpu,x,!s->cuda_latest);
+            fprintf(s->log,"CUDA final readback: padded %zu bytes\n",wMNP*sizeof(float));
+        }
+        else
+        {
+            size_t bytes = (size_t)M*N*P*sizeof(float);
+            out = fim_malloc(bytes);
+            gpu_read_cropped(gpu,out,!s->cuda_latest);
+            fprintf(s->log,"CUDA final readback: cropped %zu bytes\n",bytes);
+        }
         /* The run owns this workspace until a shape change or final cleanup. */
     }
 #endif
@@ -499,7 +513,7 @@ float * deconvolve_shb(float * restrict im,
         fim_tiff_write(ftif, "fulldump.tif", x, NULL, wM, wN, wP);
     }
 
-    float * out = fim_subregion(x, wM, wN, wP, M, N, P);
+    if(!out) out = fim_subregion(x, wM, wN, wP, M, N, P);
 
     if(x != NULL)
     {

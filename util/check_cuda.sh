@@ -2,6 +2,7 @@
 set -euo pipefail
 unset DW_DISABLE_PSF_CACHE DW_DISABLE_TILE_CACHE DW_DISABLE_WEIGHT_CACHE
 unset DW_DISABLE_CUDA DW_DISABLE_OPENCL DW_DISABLE_CUDA_PSF DW_DISABLE_CUDA_INIT
+unset DW_DISABLE_CUDA_CROP
 gpu=$(realpath "$1")
 cpu=$(realpath "${2:-$1}")
 tmp=$(mktemp -d)
@@ -17,6 +18,12 @@ for q in 0 1 2; do
     "$gpu" --method shbcuda --out "gpu$q.tif" "${args[@]}"
     grep -q '^PSF transform: cuFFT' "gpu$q.tif.log.txt"
     grep -q '^SHB initialization: CUDA flat' "gpu$q.tif.log.txt"
+    # A crop changes addresses, not arithmetic. Require exact voxel equality
+    # against full readback for contiguous, partially and fully padded grids.
+    DW_DISABLE_CUDA_CROP=1 "$gpu" --method shbcuda --out "padded$q.tif" "${args[@]}"
+    grep -q '^CUDA final readback: cropped 175760 bytes' "gpu$q.tif.log.txt"
+    grep -q '^CUDA final readback: padded ' "padded$q.tif.log.txt"
+    ./check "padded$q.tif" "gpu$q.tif" | grep -Fx 'relative L2: 0'
     printf 'bq=%s ' "$q"
     ./check "cpu$q.tif" "gpu$q.tif"
 done
@@ -45,6 +52,11 @@ grep -q '^PSF transform: FFTW' tie_host.tif.log.txt
 # Upstream returns the preceding update; compare like with like.
 "$gpu" --method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 --out latest.tif image.tif psf.tif
 ./check cpu2.tif latest.tif
+# Full diagnostics must still expose the padded grid and the same final ROI.
+"$gpu" --method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 --fulldump --out dump.tif image.tif psf.tif
+test -s fulldump.tif
+grep -q '^CUDA final readback: padded ' dump.tif.log.txt
+./check latest.tif dump.tif
 # Eleven latest updates must match twelve historical passes on every route.
 auto=(--gpu --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 image.tif psf.tif)
 "$gpu" --out auto.tif "${auto[@]}"
@@ -75,6 +87,9 @@ END { if (!areas || areas != plans) exit 1 }' tiled_gpu.tif.log.txt
 test "$(grep -c 'boundary weights: CUDA' tiled_gpu.tif.log.txt)" -eq 4
 test "$(grep -c 'PSF cache: hit' tiled_gpu.tif.log.txt)" -eq 2
 test "$(grep -c '^SHB initialization: CUDA flat' tiled_gpu.tif.log.txt)" -eq 4
+test "$(grep -c '^CUDA final readback: cropped ' tiled_gpu.tif.log.txt)" -eq 4
+DW_DISABLE_CUDA_CROP=1 "$gpu" --method shbcuda --out tiled_padded.tif "${args[@]}"
+./check tiled_padded.tif tiled_gpu.tif | grep -Fx 'relative L2: 0'
 DW_DISABLE_CUDA_INIT=1 "$gpu" --method shbcuda --out tiled_host_init.tif "${args[@]}"
 ./check tiled_host_init.tif tiled_gpu.tif
 test "$(grep -c '^PSF transform: cuFFT' tiled_gpu.tif.log.txt)" -eq 2
