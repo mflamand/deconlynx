@@ -2,11 +2,16 @@
 
 ## Unreleased
 
+### Native Windows executable
+
+- Renamed the primary Windows executable to `deconlynx.exe`. Each link
+  also writes an identical `dw-cuda.exe` for existing scripts. Keep both
+  files together with the runtime DLLs when updating a deployment.
+
 ### Documentation
 
 - Adopted DeconLynx as the name of the independent `cuda-wsl` fork.
-  The repository, branch, executable names, version output, environment
-  variables and cache locations have not changed. No script migration is needed.
+  The initial documentation change did not require script migration.
 - Added [credits](AUTHORS.md) and [citation guidance](README.md#citation-and-license).
 
 ### Earlier work on this branch

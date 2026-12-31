@@ -25,10 +25,11 @@ spread function (PSF). This example requests 50 updates and float output:
 dw --gpu --cuda-latest --iter 50 --float --out result.tif image.tif psf.tif
 ```
 
-On Windows, run the same options with `.\dw-cuda.exe` from the build's
-`bin` directory. The name change is documentation-only: existing commands,
-`DW_*` variables and cache paths still work. Version output still identifies
-the program as `deconwolf`.
+On Windows, run the same options with `.\deconlynx.exe` from the build's
+`bin` directory. Existing scripts can keep using `.\dw-cuda.exe`: the
+Windows build creates a byte-identical compatibility copy alongside the
+primary executable. Both names use the same `DW_*` variables and cache
+paths. The version command still reports the underlying Deconwolf version.
 
 See the [build and validation guide](CUDA-WSL.md), [change history](CHANGELOG.md)
 and [project credits](AUTHORS.md).
@@ -64,7 +65,7 @@ vcpkg install --triplet x64-windows --x-manifest-root=windows --x-install-root="
 if ($LASTEXITCODE) { throw 'vcpkg install failed' }
 .\windows\build.cmd
 if ($LASTEXITCODE) { throw 'Native build failed' }
-& "$env:DW_NATIVE_BUILD\bin\dw-cuda.exe" --version
+& "$env:DW_NATIVE_BUILD\bin\deconlynx.exe" --version
 ```
 
 ### One Windows executable for multiple NVIDIA GPUs
@@ -77,7 +78,7 @@ $env:DW_ARCH = 'universal'
 $env:DW_NATIVE_BUILD = Join-Path $PWD.Path 'build\native-universal'
 .\windows\build.cmd
 if ($LASTEXITCODE) { throw 'Universal build failed' }
-& "$env:DW_NATIVE_BUILD\bin\dw-cuda.exe" --version
+& "$env:DW_NATIVE_BUILD\bin\deconlynx.exe" --version
 ```
 
 This preset targets CUDA Toolkit 13.5. It embeds native kernels for
@@ -87,7 +88,7 @@ This preset targets CUDA Toolkit 13.5. It embeds native kernels for
 recognize every target. For a faster local build, set a single target
 such as `sm_89` instead.
 
-Copy the entire `bin` directory, not just `dw-cuda.exe`. The destination
+Copy the entire `bin` directory, not just `deconlynx.exe`. The destination
 needs a compatible NVIDIA driver for CUDA and the x64 Visual C++ runtime.
 Use `--method shbcuda` to test CUDA without automatic fallback. The
 Windows executable is not a Linux or WSL build.
@@ -102,8 +103,8 @@ dw --gpu --iter 20 --float --out result.tif image.tif psf.tif
 ```
 
 In the PowerShell session above, replace `dw` with
-`& "$env:DW_NATIVE_BUILD\bin\dw-cuda.exe"`. With the default Windows
-build directory, use `.\build\native\bin\dw-cuda.exe` from the repository
+`& "$env:DW_NATIVE_BUILD\bin\deconlynx.exe"`. With the default Windows
+build directory, use `.\build\native\bin\deconlynx.exe` from the repository
 root. Replace `image.tif` and `psf.tif` with
 your image stack and point spread function.
 

@@ -2,8 +2,10 @@
 
 [DeconLynx](README.md) is an independent fork based on
 [this Deconwolf revision](https://github.com/elgw/deconwolf/commit/76c7bbe1d0713a9ed330740dd2052afd3b84741d).
-Build the `cuda-wsl` branch for these tests. The existing `dw` and
-`dw-cuda.exe` names, CMake targets and `DW_*` settings are intentional.
+Build the `cuda-wsl` branch for these tests. The native Windows build
+produces `deconlynx.exe` and a compatibility copy named `dw-cuda.exe`.
+The Linux/WSL command remains `dw`. CMake targets and `DW_*` settings
+are unchanged.
 See [project credits](AUTHORS.md) for the original method and fork contributions.
 
 Tested on Ubuntu 24.04, CUDA 13.1, GeForce RTX 3080 (10 GiB). No system install needed.
@@ -60,7 +62,7 @@ vcpkg install --triplet x64-windows --x-manifest-root=windows --x-install-root="
 $env:DW_ARCH = "sm_86"  # Change for your GPU.
 .\windows\build.cmd
 $env:Path = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:Path"
-.\build\native\bin\dw-cuda.exe --version
+.\build\native\bin\deconlynx.exe --version
 ```
 
 The script defaults to the sibling native-win tools directory if DW_TOOLS
@@ -81,7 +83,7 @@ $env:DW_LLVM_ROOT = (Resolve-Path ..\native-win\llvm23).Path
 $env:DW_NATIVE_BUILD = "$PWD\build\native-llvm23"
 $env:DW_ARCH = "sm_120"  # Change for your GPU.
 .\windows\build.cmd
-& "$env:DW_NATIVE_BUILD\bin\dw-cuda.exe" --version
+& "$env:DW_NATIVE_BUILD\bin\deconlynx.exe" --version
 ```
 
 Without these overrides the build uses the original llvm directory and

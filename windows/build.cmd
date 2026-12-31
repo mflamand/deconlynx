@@ -65,8 +65,11 @@ popd
 setlocal EnableDelayedExpansion
 set "OBJS="
 for /f %%i in ('dir /b obj\*.obj ^| findstr /v /b /c:"tr_" /c:"kd_"') do set "OBJS=!OBJS! obj\%%i"
-link /NOLOGO /OPT:REF /OUT:bin\dw-cuda.exe !OBJS! obj\kd.lib obj\tr.lib /LIBPATH:"%DEP%\lib" /LIBPATH:"%CUDA_PATH%\lib\x64" /LIBPATH:"%LLVM%\lib" cudart_static.lib cufft.lib OpenCL.lib delayimp.lib /DELAYLOAD:%FFT_NAME% /DELAYLOAD:OpenCL.dll libomp.lib fftw3f.lib fftw3.lib gsl.lib gslcblas.lib getopt.lib tiff.lib libpng16.lib z.lib || exit /b 1
+link /NOLOGO /OPT:REF /OUT:bin\deconlynx.exe !OBJS! obj\kd.lib obj\tr.lib /LIBPATH:"%DEP%\lib" /LIBPATH:"%CUDA_PATH%\lib\x64" /LIBPATH:"%LLVM%\lib" cudart_static.lib cufft.lib OpenCL.lib delayimp.lib /DELAYLOAD:%FFT_NAME% /DELAYLOAD:OpenCL.dll libomp.lib fftw3f.lib fftw3.lib gsl.lib gslcblas.lib getopt.lib tiff.lib libpng16.lib z.lib || exit /b 1
 copy /y "%FFT_DLL%" bin\ >nul || exit /b 1
 copy /y "%DEP%\bin\*.dll" bin\ >nul
 copy /y "%LLVM%\bin\libomp.dll" bin\ >nul
-bin\dw-cuda.exe --version
+rem Refresh the legacy name on every link, including link-only rebuilds.
+rem A copy works in ZIP distributions without symlink permissions.
+copy /b /y bin\deconlynx.exe bin\dw-cuda.exe >nul || exit /b 1
+bin\deconlynx.exe --version
