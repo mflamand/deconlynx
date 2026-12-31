@@ -108,8 +108,8 @@ Relative L2 error against unmodified upstream CPU SHB (acceptance: below 1e-4):
 
 ## Scope
 
-CPU: TIFF I/O, PSF cropping and normalization, initialization and stopping logic.
-GPU: PSF padding, peak alignment and FFT, boundary weights, resident
+CPU: TIFF I/O, PSF cropping and normalization, image sum and stopping logic.
+GPU: flat SHB initialization, PSF padding, peak alignment and FFT, boundary weights, resident
 iterates, extrapolation, forward and adjoint 3D
 cuFFT convolutions, ratio, error reduction and positivity. The final buffer swap
 matches upstream CPU SHB, which returns the previous iterate. Specify multiple
@@ -151,6 +151,21 @@ Set `DW_DISABLE_PSF_CACHE=1` to repeat PSF preparation without disabling
 cuFFT plan reuse. Unset both variables for normal operation.
 The mixed-size regression test checks two hits and two misses, then forces
 four misses and compares the resulting volumes.
+
+## Flat SHB initialization
+
+For the default flat start, the CPU still sums the input tile and divides
+by the padded voxel count using the original rounding. A single CUDA kernel
+fills both the current and previous estimates with that scalar, including
+the padding. This also resets momentum on reused tiles. The GPU buffers
+are the same size as before; the savings are in host allocations and copies.
+The padded host output is allocated only at readback unless iteration dumps
+or TSV diagnostics need it earlier.
+
+Look for `SHB initialization: CUDA flat` in the log. Set
+`DW_DISABLE_CUDA_INIT=1` to compare with host initialization and upload,
+then unset it for normal use. The identity and low-pass starts always use
+the host path. PSF preparation is controlled independently.
 
 ## GPU workspace and boundary weights
 

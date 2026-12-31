@@ -24,7 +24,7 @@ int gpu_psf_hit(const dw_gpu_plans *,int64_t,int64_t,int64_t,dw_psf_key);
 size_t gpu_free_bytes(void);
 size_t gpu_required(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int,size_t);
 dw_gpu *gpu_start(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
-                  const float *,const float *,int,const void *,dw_psf_key,int psf_hit,
+                  const float *,const float *,float flat_value,int,const void *,dw_psf_key,int psf_hit,
                   dw_gpu_plans **,FILE *);
 double gpu_step(dw_gpu *,double,float,int,int);
 void gpu_read(dw_gpu *,float *,int);

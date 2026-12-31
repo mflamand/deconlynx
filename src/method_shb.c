@@ -289,19 +289,29 @@ float * deconvolve_shb(float * restrict im,
         }
     }
 
-    float sumg = fim_sum(im, M*N*P);
-
     /*  x -- the initial guess
      *  xp -- the previous guess, initially set the same as x
      */
 
     float * x = NULL;
     float * xp = NULL;
+    int device_flat = 0;
+    float flat_value = 0.f;
 
     if(s->start_condition == DW_START_FLAT)
     {
-         x = fim_constant(wMNP, sumg/wMNP);
-         xp = fim_copy(x, wMNP);
+        // Keep the original double-accumulation and float rounding. Only
+        // the scalar, not a padded host volume, is needed to seed CUDA.
+        flat_value = fim_sum(im, M*N*P)/wMNP;
+#ifdef DW_CUDA
+        device_flat = s->method == DW_METHOD_SHBCUDA &&
+                      !getenv("DW_DISABLE_CUDA_INIT");
+#endif
+        if(!device_flat)
+        {
+            x = fim_constant(wMNP, flat_value);
+            xp = fim_copy(x, wMNP);
+        }
     }
 
     if(s->start_condition == DW_START_IDENTITY)
@@ -324,7 +334,7 @@ float * deconvolve_shb(float * restrict im,
     }
 
 
-    if( x == NULL || xp == NULL)
+    if(!device_flat && (x == NULL || xp == NULL))
     {
         fprintf(stderr, "Internal error in %s %d\n", __FILE__, __LINE__);
         exit(EXIT_FAILURE);
@@ -337,8 +347,12 @@ float * deconvolve_shb(float * restrict im,
     dw_gpu *gpu = NULL;
     if(s->method == DW_METHOD_SHBCUDA)
     {
-        gpu = gpu_start(M,N,P,wM,wN,wP,im,x,s->borderQuality > 0,cK,
+        gpu = gpu_start(M,N,P,wM,wN,wP,im,x,flat_value,s->borderQuality > 0,cK,
                         key,hit,&s->cuda_plans,s->log);
+        // Diagnostics read back the current estimate during iteration.
+        // Otherwise defer the single host buffer until the final download.
+        if(device_flat && (s->iterdump > 0 || s->tsv))
+            x = fim_malloc(wMNP*sizeof(float));
         fim_free(psf);
         if(cK) fim_free(cK);
         cK = NULL;
@@ -451,14 +465,13 @@ float * deconvolve_shb(float * restrict im,
     {
         /* Upstream saves the previous iterate. Only --cuda-latest selects
            the just-completed update; the CPU comparison must use N+1. */
-        gpu_read(gpu,xp,!s->cuda_latest);
+        if(!x) x = fim_malloc(wMNP*sizeof(float));
+        gpu_read(gpu,x,!s->cuda_latest);
         /* The run owns this workspace until a shape change or final cleanup. */
     }
 #endif
-
-    // CUDA already read the requested result into xp. For CPU fallback,
-    // x is the latest update, so skip the historical swap when requested.
-    if(s->method==DW_METHOD_SHBCUDA || !s->auto_gpu || !s->cuda_latest)
+    // Only the CPU path swaps host iterates. CUDA selected the result above.
+    if(s->method != DW_METHOD_SHBCUDA && (!s->auto_gpu || !s->cuda_latest))
     {
         float * t = x;
         x = xp;

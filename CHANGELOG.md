@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### CUDA SHB initialization
+
+- Initialize both flat SHB estimates on the GPU from the original scalar
+  image mean over the padded grid. This removes the padded estimate upload
+  and device copy. Set `DW_DISABLE_CUDA_INIT=1` to restore the host path.
+
 ### CUDA PSF preparation
 
 - On a spectrum cache miss, CUDA SHB uploads the compact PSF, finds its

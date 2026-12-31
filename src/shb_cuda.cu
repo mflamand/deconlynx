@@ -512,8 +512,16 @@ static void transform_psf(dw_gpu &g,dw_psf_key key,cufftComplex *out)
     CUDA(cudaStreamSynchronize(0));
 }
 
+// Set both estimates in one pass, including the padded region. The first
+// extrapolation must see zero momentum even when a tile reuses old buffers.
+__global__ void initialize_flat(float *x,float *prev,int count,float value)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<count) x[i]=prev[i]=value;
+}
+
 dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
-                  const float *image,const float *x,int weighted,const void *psf,
+                  const float *image,const float *x,float flat_value,int weighted,const void *psf,
                   dw_psf_key key,int psf_hit,dw_gpu_plans **slot,FILE *log)
 {
     if(key.m<1 || key.n<1 || key.p<1 || key.m>a || key.n>b || key.p>c){
@@ -576,8 +584,15 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
                     buffers ? "reused" : "allocated",!weighted ? "off" : weights ? "hit" : "miss");
     // gpu_step swaps the pointers. Reset both regardless of iteration parity.
     CUDA(cudaMemcpy(g->image,image,sizeof(float)*m*n*p,cudaMemcpyHostToDevice));
-    CUDA(cudaMemcpy(g->x,x,sizeof(float)*g->total,cudaMemcpyHostToDevice));
-    CUDA(cudaMemcpy(g->prev,g->x,sizeof(float)*g->total,cudaMemcpyDeviceToDevice));
+    if(x){
+        // Identity, low-pass and the explicit host control supply an array.
+        CUDA(cudaMemcpy(g->x,x,sizeof(float)*g->total,cudaMemcpyHostToDevice));
+        CUDA(cudaMemcpy(g->prev,g->x,sizeof(float)*g->total,cudaMemcpyDeviceToDevice));
+    } else {
+        initialize_flat<<<blocks(g->total),threads>>>(g->x,g->prev,g->total,flat_value);
+        CUDA(cudaGetLastError());
+    }
+    if(log) fprintf(log,"SHB initialization: %s\n",x ? "host upload" : "CUDA flat");
     // The spectrum is read-only in multiply(). It shares the plans' lifetime.
     if(!psf_hit){
         size_t count=size_t(key.m)*key.n*key.p;

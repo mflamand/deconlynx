@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 unset DW_DISABLE_PSF_CACHE DW_DISABLE_TILE_CACHE DW_DISABLE_WEIGHT_CACHE
-unset DW_DISABLE_CUDA DW_DISABLE_OPENCL DW_DISABLE_CUDA_PSF
+unset DW_DISABLE_CUDA DW_DISABLE_OPENCL DW_DISABLE_CUDA_PSF DW_DISABLE_CUDA_INIT
 gpu=$(realpath "$1")
 cpu=$(realpath "${2:-$1}")
 tmp=$(mktemp -d)
@@ -16,8 +16,24 @@ for q in 0 1 2; do
     "$cpu" --method shb --out "cpu$q.tif" "${args[@]}"
     "$gpu" --method shbcuda --out "gpu$q.tif" "${args[@]}"
     grep -q '^PSF transform: cuFFT' "gpu$q.tif.log.txt"
+    grep -q '^SHB initialization: CUDA flat' "gpu$q.tif.log.txt"
     printf 'bq=%s ' "$q"
     ./check "cpu$q.tif" "gpu$q.tif"
+done
+# One historical pass returns the initial estimate. The latest convention
+# returns update one. Exercise the deferred output and diagnostic buffers.
+args=(--method shbcuda --iter 1 --float --threads 2 --verbose 0 --bq 2 image.tif psf.tif)
+for mode in previous latest; do
+    extra=()
+    if [[ $mode == latest ]]; then extra=(--cuda-latest --tsv trace.tsv); fi
+    "$gpu" --out "$mode-flat.tif" "${extra[@]}" "${args[@]}"
+    DW_DISABLE_CUDA_INIT=1 "$gpu" --out "$mode-host.tif" "${extra[@]}" "${args[@]}"
+    grep -q '^SHB initialization: host upload' "$mode-host.tif.log.txt"
+    ./check "$mode-host.tif" "$mode-flat.tif"
+done
+for mode in id lp; do
+    "$gpu" "--start_$mode" --out "$mode.tif" "${args[@]}"
+    grep -q '^SHB initialization: host upload' "$mode.tif.log.txt"
 done
 # Change only PSF preparation. Padding, SHB iterations and device stay fixed.
 args=(--method shbcuda --iter 12 --float --threads 2 --verbose 0 --bq 2 image.tif tied.tif)
@@ -58,6 +74,9 @@ awk '/^Shared cuFFT workspace:/ {
 END { if (!areas || areas != plans) exit 1 }' tiled_gpu.tif.log.txt
 test "$(grep -c 'boundary weights: CUDA' tiled_gpu.tif.log.txt)" -eq 4
 test "$(grep -c 'PSF cache: hit' tiled_gpu.tif.log.txt)" -eq 2
+test "$(grep -c '^SHB initialization: CUDA flat' tiled_gpu.tif.log.txt)" -eq 4
+DW_DISABLE_CUDA_INIT=1 "$gpu" --method shbcuda --out tiled_host_init.tif "${args[@]}"
+./check tiled_host_init.tif tiled_gpu.tif
 test "$(grep -c '^PSF transform: cuFFT' tiled_gpu.tif.log.txt)" -eq 2
 # Two distinct edge shapes, each used twice. Do not assert a specific
 # winner: trial timing varies by device and padding changes the SHB domain.
