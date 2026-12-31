@@ -7,6 +7,14 @@
 #include <utility>
 #include <cstring>
 #include <chrono>
+#include <string>
+#include <filesystem>
+#include <sstream>
+#include <iomanip>
+#include <locale>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #define DW_STR_IMPL(x) #x
@@ -178,6 +186,114 @@ struct dw_fft_choices {
     struct entry { int device,bq; grid input,base,pick; size_t bytes; double ms; };
     entry entries[128];
     unsigned next;
+    int64_t width,height,depth;
+    int pad;
+};
+void gpu_fft_image(dw_fft_choices **cache,int64_t m,int64_t n,int64_t p,int pad)
+{
+    if(!*cache) *cache=new dw_fft_choices{};
+    auto &s=**cache;
+    if(s.width!=m || s.height!=n || s.depth!=p || s.pad!=pad){
+        // Do not let a previous image bypass the on-disk key via the RAM cache.
+        s=dw_fft_choices{};
+        s.width=m; s.height=n; s.depth=p; s.pad=pad;
+    }
+}
+
+// One small record per shape. A changed candidate list or timing policy
+// must bump the schema version. No filenames, pixels or plan handles persist.
+struct fft_disk {
+    std::string key,path;
+    fft_disk(const dw_fft_choices &s,int device,int bq,grid input,grid base)
+    {
+        namespace fs=std::filesystem;
+        const char *override_dir=std::getenv("DW_CUDA_FFT_CACHE");
+        if(override_dir && (!*override_dir || !std::strcmp(override_dir,"off"))) return;
+        int version=0,driver=0;
+        cudaDeviceProp prop{};
+        if(cudaGetDeviceProperties(&prop,device)!=cudaSuccess ||
+           cufftGetVersion(&version)!=CUFFT_SUCCESS ||
+           cudaDriverGetVersion(&driver)!=cudaSuccess) return;
+        char uuid[33]={};
+        for(int i=0;i<16;i++)
+            std::snprintf(uuid+2*i,3,"%02x",unsigned((unsigned char)prop.uuid.bytes[i]));
+        if(!std::strcmp(uuid,"00000000000000000000000000000000")) return;
+        std::ostringstream name;
+        name.imbue(std::locale::classic());
+        name<<"v1-"<<uuid<<"-fft"<<version<<"-drv"<<driver
+            <<"-"<<s.width<<"x"<<s.height<<"x"<<s.depth<<"-p"<<s.pad<<"-b"<<bq
+            <<"-"<<input.x<<"x"<<input.y<<"x"<<input.z
+            <<"-"<<base.x<<"x"<<base.y<<"x"<<base.z;
+        key=name.str();
+        // A read-only or unavailable cache must not prevent reconstruction.
+        try {
+            fs::path dir;
+            if(override_dir) dir=override_dir;
+            else {
+#ifdef _WIN32
+                const char *root=std::getenv("LOCALAPPDATA");
+                if(!root || !*root) return;
+                dir=fs::path(root)/"Deconwolf"/"cuda-fft";
+#else
+                const char *root=std::getenv("XDG_CACHE_HOME");
+                const char *home=std::getenv("HOME");
+                if(root && *root=='/') dir=root;
+                else if(home && *home) dir=fs::path(home)/".cache";
+                else return;
+                dir/="deconwolf/cuda-fft";
+#endif
+            }
+            std::error_code ec;
+            fs::create_directories(dir,ec);
+            if(!ec) path=(dir/(key+".txt")).string();
+        } catch(const fs::filesystem_error &) { path.clear(); }
+    }
+    bool read(size_t &index,double &ms,size_t limit) const
+    {
+        if(path.empty()) return false;
+        FILE *f=std::fopen(path.c_str(),"rb");
+        if(!f) return false;
+        char buf[512];
+        size_t n=std::fread(buf,1,sizeof buf,f);
+        bool valid=n && n<sizeof buf && buf[n-1]=='\n' && !std::ferror(f);
+        std::fclose(f);
+        if(!valid) return false;
+        std::istringstream row(std::string(buf,n));
+        row.imbue(std::locale::classic());
+        std::string saved,extra;
+        size_t next=0;
+        // Re-run the search if additional VRAM made a rejected grid viable.
+        return (row>>saved>>index>>ms>>next) && saved==key &&
+               ms>0 && ms<1e6 && limit<next && !(row>>extra);
+    }
+    void write(size_t index,double ms,size_t next,FILE *log) const
+    {
+        if(path.empty()) return;
+        std::ostringstream row;
+        row.imbue(std::locale::classic());
+        row<<key<<" "<<index<<" "<<std::setprecision(17)<<ms<<" "<<next<<"\n";
+        const std::string data=row.str();
+#ifdef _WIN32
+        auto pid=GetCurrentProcessId();
+#else
+        auto pid=getpid();
+#endif
+        // Publish complete records atomically; parallel processes may race
+        // to tune the same image shape without reading a partial write.
+        std::string tmp=path+"."+std::to_string(pid)+"."+
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".tmp";
+        FILE *f=std::fopen(tmp.c_str(),"wbx");
+        if(!f){ fprintf(log,"CUDA FFT disk cache: write unavailable\n"); return; }
+        bool ok=std::fwrite(data.data(),1,data.size(),f)==data.size();
+        ok=std::fclose(f)==0 && ok;
+#ifdef _WIN32
+        ok=ok && MoveFileExA(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING);
+#else
+        ok=ok && std::rename(tmp.c_str(),path.c_str())==0;
+#endif
+        if(!ok) std::remove(tmp.c_str());
+        fprintf(log,"CUDA FFT disk cache: %s\n",ok?"saved":"write failed");
+    }
 };
 void gpu_free_choices(dw_fft_choices **cache)
 {
@@ -286,6 +402,24 @@ size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
     size_t peak=0;
     double best=0;
     size_t original=SIZE_MAX;
+    fft_disk disk(**cache,device,bq,input,base);
+    size_t winner=0,next_limit=SIZE_MAX;
+    double saved_ms=0;
+    if(disk.read(winner,saved_ms,limit) && winner<sizeof(candidates)/sizeof(*candidates)){
+        // Use a locally generated grid, never dimensions or byte counts from
+        // disk. Query the current library for workspace before trusting a hit.
+        grid d=candidates[winner];
+        if(d.volume()<=base.volume()*120/100){
+            size_t need=gpu_required(m,n,p,d.x,d.y,d.z,1,limit);
+            if(need<=limit){
+                if(timing) *timing=saved_ms;
+                (*cache)->entries[(*cache)->next++%128]={device,bq,input,base,d,need,saved_ms};
+                use(d,"disk hit",need);
+                return need;
+            }
+            fprintf(log,"CUDA FFT disk cache: over budget, retuning\n");
+        }
+    }
     for(size_t i=0;i<sizeof(candidates)/sizeof(*candidates);i++){
         grid d=candidates[i];
         bool duplicate=false;
@@ -293,6 +427,7 @@ size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
         if(duplicate || d.volume()>base.volume()*120/100) continue;
         size_t bytes=gpu_required(m,n,p,d.x,d.y,d.z,1,limit);
         if(bytes>limit){
+            if(bytes<next_limit) next_limit=bytes;
             fprintf(log,"CUDA FFT rejected: %dx%dx%d (budget or plan)\n",d.x,d.y,d.z);
             continue;
         }
@@ -300,7 +435,7 @@ size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
         double ms=pair_ms(d);
         fprintf(log,"CUDA FFT trial: %dx%dx%d %.4f ms/pair\n",d.x,d.y,d.z,ms);
         if(ms>0 && (!best || ms<best)){
-            best=ms; pick=d; peak=bytes;
+            best=ms; pick=d; peak=bytes; winner=i;
         }
     }
     if(!best){
@@ -313,6 +448,7 @@ size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
         fprintf(log,"CUDA FFT: %s\n",original==SIZE_MAX?"no grid in budget":"retaining original grid");
         return original;
     }
+    disk.write(winner,best,next_limit,log);
     if(timing) *timing=best;
     (*cache)->entries[(*cache)->next++%128]={device,bq,input,base,pick,peak,best};
     use(pick,"selected",peak);

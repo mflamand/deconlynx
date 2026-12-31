@@ -10,6 +10,7 @@ int gpu_probe(void);
 typedef struct dw_gpu_plans dw_gpu_plans;
 typedef struct dw_fft_choices dw_fft_choices;
 void gpu_free_choices(dw_fft_choices **);
+void gpu_fft_image(dw_fft_choices **,int64_t,int64_t,int64_t,int);
 /* With a non-null timing result, preflight a shape against a layout budget.
  * Otherwise apply its cached choice at execution, checking live memory. */
 size_t gpu_choose_grid(dw_fft_choices **,dw_gpu_plans **,int64_t,int64_t,int64_t,

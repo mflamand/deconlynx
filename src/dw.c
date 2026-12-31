@@ -2877,6 +2877,9 @@ int dw_run(dw_opts * s)
     // A zero-iteration copy needs no GPU and must work without a CUDA context.
     const int automatic=s->method==DW_METHOD_SHBCUDA && s->tiling_maxSize<0 && s->nIter!=0;
     int original_limit=s->tiling_maxSize;
+    // Record the source extent before automatic layout search or manual tiling.
+    if(s->method==DW_METHOD_SHBCUDA && s->cuda_fft_auto && s->borderQuality>0 && s->nIter!=0)
+        gpu_fft_image(&s->cuda_choices,M,N,P,s->tiling_padding);
     if(automatic && s->zcrop<=0 && s->auto_zcrop<=0){
         psf=prepare_psf(s,M,N,P,&pM,&pN,&pP);
         s->tiling_maxSize=cuda_layout(s,M,N,P,psf,pM,pN,pP);
