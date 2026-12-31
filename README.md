@@ -22,8 +22,11 @@ With the Linux executable on PATH, supply a TIFF stack and its point
 spread function (PSF). This example requests 50 updates and float output:
 
 ```bash
-dw --gpu --cuda-latest --iter 50 --float --out result.tif image.tif psf.tif
+deconlynx --gpu --cuda-latest --iter 50 --float --out result.tif image.tif psf.tif
 ```
+
+On Linux and WSL2, `dw` is a relative symlink to `deconlynx`. Keep both
+files together if you move the executable and need the legacy command.
 
 On Windows, run the same options with `.\deconlynx.exe` from the build's
 `bin` directory. Existing scripts can keep using `.\dw-cuda.exe`: the
@@ -100,10 +103,10 @@ Use `--gpu` to let DeconLynx choose a backend for SHB deconvolution.
 Without `--gpu` or an explicit method, DeconLynx runs on the CPU.
 
 ```bash
-dw --gpu --iter 20 --float --out result.tif image.tif psf.tif
+deconlynx --gpu --iter 20 --float --out result.tif image.tif psf.tif
 ```
 
-In the PowerShell session above, replace `dw` with
+In the PowerShell session above, replace `deconlynx` with
 `& "$env:DW_NATIVE_BUILD\bin\deconlynx.exe"`. With the default Windows
 build directory, use `.\build\native\bin\deconlynx.exe` from the repository
 root. Replace `image.tif` and `psf.tif` with
@@ -148,7 +151,7 @@ for diagnostic switches and the `--cuda-latest` iteration convention.
 Add `--cuda-fft-auto` to a CUDA-enabled build, for example:
 
 ```sh
-dw --gpu --cuda-fft-auto --cuda-latest --iter 50 --float --noplan --bq 1 --out tuned.tif image.tif psf.tif
+deconlynx --gpu --cuda-fft-auto --cuda-latest --iter 50 --float --noplan --bq 1 --out tuned.tif image.tif psf.tif
 ```
 
 Without an explicit `--tilesize`, this option compares the first two

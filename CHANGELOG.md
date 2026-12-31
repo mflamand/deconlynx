@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Linux and WSL2 executable
+
+- Linux builds now produce `deconlynx` and a relative `dw` symlink.
+  Both commands are installed together. Existing CMake scripts can
+  continue to build the `dw` target.
+
 ### Command-line identity
 
 - The main CLI banner and `--version` now identify DeconLynx and credit

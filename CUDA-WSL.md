@@ -4,7 +4,8 @@
 [this Deconwolf revision](https://github.com/elgw/deconwolf/commit/76c7bbe1d0713a9ed330740dd2052afd3b84741d).
 Build the `cuda-wsl` branch for these tests. The native Windows build
 produces `deconlynx.exe` and a compatibility copy named `dw-cuda.exe`.
-The Linux/WSL command remains `dw`. CMake targets and `DW_*` settings
+Linux and WSL2 use `deconlynx` with `dw` as a relative symlink.
+The CMake build target remains `dw` for compatibility, and `DW_*` settings
 are unchanged.
 See [project credits](AUTHORS.md) for the original method and fork contributions.
 
@@ -20,13 +21,13 @@ Architecture 86 is for this RTX 3080. Adjust it for other GPUs.
 cmake -S . -B ~/dw-build-cuda -DENABLE_GPU=ON -DENABLE_CUDA=ON \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build ~/dw-build-cuda -j8 --target dw
-bash util/check_cuda.sh ~/dw-build-cuda/dw
-~/dw-build-cuda/dw --method shbcuda --iter 20 --float --out result.tif image.tif psf.tif
+bash util/check_cuda.sh ~/dw-build-cuda/deconlynx
+~/dw-build-cuda/deconlynx --method shbcuda --iter 20 --float --out result.tif image.tif psf.tif
 ```
 
 ## Runtime selection
 
-Run `dw --gpu --iter 20 --float --out result.tif image.tif psf.tif` to try
+Run `deconlynx --gpu --iter 20 --float --out result.tif image.tif psf.tif` to try
 CUDA first, then an OpenCL GPU, then CPU SHB. Without --gpu the default
 remains CPU. The selected method appears in the output log. Selection happens
 before processing, not after an allocation or kernel error during a run.
@@ -93,7 +94,7 @@ loads its matching OpenMP runtime.
 ## Numerical check
 
 The optional second argument to check_cuda.sh is an independent upstream CPU binary.
-On this machine: bash util/check_cuda.sh ~/dw-build-cuda/dw ~/dw-build-cpu/dw
+On this machine: bash util/check_cuda.sh ~/dw-build-cuda/deconlynx ~/dw-build-cpu/dw
 
 12 requested iterations, float TIFF, 65 x 52 x 13 synthetic volume with an edge
 feature and asymmetric 11 x 9 x 7 PSF. Short-PSF warnings are expected on this fixture.
@@ -170,7 +171,7 @@ SHB convention returns N-1. To validate N updates against the original CPU
 binary, request N+1 there. Example:
 
 ```bash
-~/dw-build-cuda/dw --method shbcuda --cuda-latest --iter 50 --float \
+~/dw-build-cuda/deconlynx --method shbcuda --cuda-latest --iter 50 --float \
   --threads 10 --noplan --bq 1 --tilepad 32 --out result50.tif image.tif psf.tif
 ```
 

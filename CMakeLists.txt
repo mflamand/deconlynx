@@ -130,7 +130,17 @@ set(dw_bw_SOURCES
   endif()
 
   add_executable(dw ${dw_SOURCES})
-  set_target_properties(dw PROPERTIES VERSION ${PROJECT_VERSION})
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Keep --target dw for existing build scripts, but link one real binary.
+    # A relative link remains valid when the bin directory is relocated.
+    set_target_properties(dw PROPERTIES OUTPUT_NAME deconlynx)
+    add_custom_command(TARGET dw POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E create_symlink
+              "$<TARGET_FILE_NAME:dw>" "$<TARGET_FILE_DIR:dw>/dw"
+      VERBATIM)
+  else()
+    set_target_properties(dw PROPERTIES VERSION ${PROJECT_VERSION})
+  endif()
 
   add_executable(dw_bw ${dw_bw_SOURCES})
   set_target_properties(dw_bw PROPERTIES VERSION ${PROJECT_VERSION})
@@ -368,6 +378,12 @@ set(dw_bw_SOURCES
 
   include(GNUInstallDirs)
   install(TARGETS dw)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Install the link itself, so --prefix, DESTDIR and packaging all work.
+    install(PROGRAMS "$<TARGET_FILE_DIR:dw>/dw" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(FILES "${CMAKE_SOURCE_DIR}/doc/man/dw.1"
+      DESTINATION "${CMAKE_INSTALL_MANDIR}/man1/" RENAME deconlynx.1)
+  endif()
   install(TARGETS dw_bw)
   install(FILES "${CMAKE_SOURCE_DIR}/doc/man/dw.1"
     DESTINATION "${CMAKE_INSTALL_MANDIR}/man1/" )

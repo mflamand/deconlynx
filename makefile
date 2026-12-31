@@ -22,6 +22,12 @@ UNAME_S := $(shell uname -s)
 $(info Host type: $(UNAME_S))
 
 dw = dw
+ifeq ($(UNAME_S),Linux)
+# Keep "make dw" working while producing one Linux executable.
+dw = deconlynx
+dw: deconlynx
+	ln -sfn deconlynx dw
+endif
 dwbw = dw_bw
 
 CFLAGS += -std=gnu11 -Wall -Wextra
@@ -424,7 +430,7 @@ npio.o
 
 $(info Everything looks ok)
 
-all: trafo kdtree $(dw) $(dwbw)
+all: trafo kdtree dw $(dwbw)
 
 $(dw): $(dw_OBJECTS) $(dw_DEPENDS)
 	$(CC) $(CFLAGS) -o $@ $^ $(dw_LIBRARIES)
@@ -437,7 +443,7 @@ $(dwbw): $(dwbw_OBJECTS)
 
 clean:
 	rm -f *.o
-	rm -f dw
+	rm -f dw $(dw)
 	rm -f dw_bw
 
 # the kernels are mostly included by cl_util.c some in method_shb_cl*
@@ -477,7 +483,11 @@ kernels:
 install:
 	# Binaries
 	cp dw_bw $(DESTDIR)/dw_bw
-	cp dw $(DESTDIR)/dw
+	cp $(dw) $(DESTDIR)/$(dw)
+ifeq ($(UNAME_S),Linux)
+	ln -sfn deconlynx $(DESTDIR)/dw
+	cp doc/man/dw.1 $(MANPATH)/deconlynx.1
+endif
 	# Man pages
 	cp doc/man/dw.1 $(MANPATH)/dw.1
 	cp doc/man/dw.1 $(MANPATH)/deconwolf.1
@@ -486,6 +496,9 @@ install:
 
 uninstall:
 	rm -f $(DESTDIR)/dw
+ifeq ($(UNAME_S),Linux)
+	rm -f $(DESTDIR)/deconlynx $(MANPATH)/deconlynx.1
+endif
 	rm -f $(DESTDIR)/dw_bw
 	rm -f $(DESTDIR)/dw_batch
 	rm -f $(MANPATH)/dw.1
