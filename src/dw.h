@@ -136,6 +136,7 @@ struct _dw_opts{
     int tiling_padding;
     int cuda_latest;
     int cuda_fft_auto;
+    size_t cuda_layout_budget; /* Nonzero only during a jointly planned job. */
     struct dw_fft_choices *cuda_choices; /* Timing results only, no GPU allocations. */
     int auto_gpu; /* Runtime choice; also preserve latest-update semantics on fallback. */
     struct dw_gpu_plans *cuda_plans; /* Owned by this run, shared by serial tiles. */

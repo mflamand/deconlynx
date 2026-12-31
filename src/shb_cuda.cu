@@ -174,9 +174,10 @@ struct grid {
     size_t volume() const { return size_t(x)*y*z; }
 };
 struct dw_fft_choices {
-    struct entry { int device; grid input,base,pick; size_t bytes; };
-    entry entries[16];
-    int next;
+    // Keep both competing layouts resident as metadata, never as GPU buffers.
+    struct entry { int device,bq; grid input,base,pick; size_t bytes; double ms; };
+    entry entries[128];
+    unsigned next;
 };
 void gpu_free_choices(dw_fft_choices **cache)
 {
@@ -190,7 +191,7 @@ static int smooth_length(int base,int largest,int alignment)
     for(int64_t n=base;n<=base+int64_t(base)/8 && n<=INT_MAX;n++){
         if(n%alignment) continue;
         int64_t rest=n;
-        const int primes[]={2,3,5,7};
+        const int primes[]={2,3,5,7,11,13};
         for(int p:primes)
             if(p<=largest) while(rest%p==0) rest/=p;
         if(rest==1) return int(n);
@@ -233,10 +234,12 @@ static double pair_ms(grid d)
     return ms;
 }
 
-void gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
-                     int64_t m,int64_t n,int64_t p,int64_t *a,int64_t *b,int64_t *c,FILE *log)
+size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
+                     int64_t m,int64_t n,int64_t p,int64_t *a,int64_t *b,int64_t *c,
+                     int bq,size_t cap,double *timing,FILE *log)
 {
-    if(*a<1 || *b<1 || *c<1 || *a>INT_MAX / *b / *c) return;
+    if(timing) *timing=0;
+    if(*a<1 || *b<1 || *c<1 || *a>INT_MAX / *b / *c) return SIZE_MAX;
     int device;
     CUDA(cudaGetDevice(&device));
     grid input{int(m),int(n),int(p)},base{int(*a),int(*b),int(*c)};
@@ -248,48 +251,72 @@ void gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
     };
     auto budget=[](){size_t free=gpu_free_bytes(); return free-free*15/100;};
     for(auto &e:(*cache)->entries){
-        if(e.device!=device || !(e.input==input) || !(e.base==base)) continue;
+        if(e.device!=device || e.bq!=bq || !(e.input==input) || !(e.base==base)) continue;
+        if(timing && e.bytes<=cap){
+            *timing=e.ms;
+            use(e.pick,"preflight hit",e.bytes);
+            return e.bytes;
+        }
         auto old=*slot;
-        if(old && old->device==device && old->tile &&
+        if(!timing && old && old->device==device && old->tile &&
            grid{old->a,old->b,old->c}==e.pick &&
            grid{old->tile->m,old->tile->n,old->tile->p}==input){
             use(e.pick,"cache hit",e.bytes);
-            return;
+            return e.bytes;
         }
         gpu_release_plans(slot);
-        if(e.bytes<=budget()){ use(e.pick,"cache hit",e.bytes); return; }
+        if(!timing && e.bytes<=budget()){ use(e.pick,"cache hit",e.bytes); return e.bytes; }
         e={}; // Re-tune when the cached choice no longer fits.
     }
     gpu_release_plans(slot);
-    const size_t limit=budget();
+    const size_t live=budget();
+    const size_t limit=cap<live?cap:live;
     auto smooth=[&](int factor,int align){
         return grid{smooth_length(base.x,factor,align),smooth_length(base.y,factor,align),
-                    smooth_length(base.z,7,1)};
+                    bq==1 ? base.z : smooth_length(base.z,7,1)};
     };
-    grid candidates[]={base,smooth(7,1),smooth(7,4),smooth(5,4),smooth(3,4)};
+    // Preserve BQ1 depth: extending partial axial support changes boundaries.
+    // Include 11/13-friendly sizes and XY-only padding for tight budgets.
+    grid xy=smooth(11,4);
+    xy.z=base.z;
+    grid nearby=xy;
+    if(bq==2) nearby.z=smooth_length(base.z,13,1);
+    grid candidates[]={base,xy,nearby,smooth(11,4),smooth(7,1),smooth(7,4),smooth(5,4),smooth(3,4)};
     grid pick=base;
     size_t peak=0;
     double best=0;
-    for(int i=0;i<5;i++){
+    size_t original=SIZE_MAX;
+    for(size_t i=0;i<sizeof(candidates)/sizeof(*candidates);i++){
         grid d=candidates[i];
         bool duplicate=false;
-        for(int j=0;j<i;j++) if(d==candidates[j]) duplicate=true;
+        for(size_t j=0;j<i;j++) if(d==candidates[j]) duplicate=true;
         if(duplicate || d.volume()>base.volume()*120/100) continue;
         size_t bytes=gpu_required(m,n,p,d.x,d.y,d.z,1,limit);
         if(bytes>limit){
             fprintf(log,"CUDA FFT rejected: %dx%dx%d (budget or plan)\n",d.x,d.y,d.z);
             continue;
         }
+        if(i==0) original=bytes;
         double ms=pair_ms(d);
         fprintf(log,"CUDA FFT trial: %dx%dx%d %.4f ms/pair\n",d.x,d.y,d.z,ms);
-        if(!i && !ms) break;
         if(ms>0 && (!best || ms<best)){
             best=ms; pick=d; peak=bytes;
         }
     }
-    if(!best){ fprintf(log,"CUDA FFT: retaining original layout\n"); return; }
-    (*cache)->entries[(*cache)->next++%16]={device,input,base,pick,peak};
+    if(!best){
+        // Explicit layouts retain their old behavior. Joint preflight must
+        // never treat a rejected base as a zero-cost, feasible candidate.
+        if(!timing && cap!=SIZE_MAX && original==SIZE_MAX){
+            fprintf(stderr,"CUDA: selected layout no longer fits the VRAM budget\n");
+            exit(EXIT_FAILURE);
+        }
+        fprintf(log,"CUDA FFT: %s\n",original==SIZE_MAX?"no grid in budget":"retaining original grid");
+        return original;
+    }
+    if(timing) *timing=best;
+    (*cache)->entries[(*cache)->next++%128]={device,bq,input,base,pick,peak,best};
     use(pick,"selected",peak);
+    return peak;
 }
 
 static void prepare_weights(dw_gpu &g);

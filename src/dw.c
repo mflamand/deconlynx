@@ -1684,7 +1684,7 @@ void dw_usage(__attribute__((unused)) const int argc, char ** argv, const dw_opt
            "Run unit tests\n");
 #ifdef DW_CUDA
     printf("  --cuda-latest\n\tSave the latest update with shbcuda or --gpu, including fallback.\n");
-    printf("  --cuda-fft-auto\n\tTime nearby CUDA FFT grids (bq 1/2); extra padding can change results.\n");
+    printf("  --cuda-fft-auto\n\tCompare VRAM-safe CUDA grids and tile layouts (bq 1/2); results may change.\n");
 #endif
     printf("  --tilesize N\n\t"
 #ifdef DW_CUDA
@@ -2729,6 +2729,11 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
     // Enumerate candidate divisions of the long axis. Check actual edge and
     // interior dimensions, since smaller FFTs can require more workspace.
     const i64 longest=M>N ? M : N;
+    const int joint=s->cuda_fft_auto && bq>0;
+    if(joint) s->cuda_layout_budget=budget;
+    int feasible=0,best_tiles=0,best_side=0;
+    size_t best_peak=0;
+    double best_score=0;
     for(i64 parts=1;parts<=longest;parts++){
         i64 side=(longest+parts-1)/parts;
         if(parts>1 && (side<32 || side<=s->tiling_padding)) break;
@@ -2736,6 +2741,7 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
            s->iterdump || s->fulldump || s->input_image || !s->imFile ||
            !s->outFile || s->write_result_to_buffer || s->lookahead>0 ||
            s->zcrop>0 || s->auto_zcrop>0)){
+            if(feasible) break; // An untiled job may forbid the next layout.
             fprintf(stderr,"CUDA: whole volume exceeds budget and requested options require untiled processing.\n");
             exit(EXIT_FAILURE);
         }
@@ -2743,14 +2749,18 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
         tiling *layout=tiling_create(M,N,P,side,s->tiling_padding);
         size_t peak=0;
         i64 shapes[32][2];
+        double costs[32]={0}, score=0;
+        int timed=1;
         int count=0;
         for(int t=0;t<layout->nTiles;t++){
             i64 m=layout->tiles[t]->xsize[0], n=layout->tiles[t]->xsize[1];
             int seen=0;
             for(int j=0;j<count;j++)
-                if(shapes[j][0]==m && shapes[j][1]==n) seen=1;
+                if(shapes[j][0]==m && shapes[j][1]==n){
+                    // Repeated tiles share plans, not the iteration work.
+                    score+=costs[j]; seen=1; break;
+                }
             if(seen) continue;
-            if(count<32){ shapes[count][0]=m; shapes[count++][1]=n; }
             i64 u=pM,v=pN,w=pP;
             if(parts>1){
                 dw_opts quiet=*s;
@@ -2760,25 +2770,49 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
                 copy=psf_autocrop(copy,&u,&v,&w,m,n,P,&quiet);
                 fim_free(copy);
             }
-            size_t need=gpu_required(m,n,P,expanded_dim(m,u,bq),expanded_dim(n,v,bq),
-                                     expanded_dim(P,w,bq),bq>0,budget);
+            i64 a=expanded_dim(m,u,bq),b=expanded_dim(n,v,bq),c=expanded_dim(P,w,bq);
+            double ms=0;
+            // Check every candidate's actual cuFFT scratch, not just the
+            // minimum grid: a padded plan can require less temporary space.
+            size_t need=joint ? gpu_choose_grid(&s->cuda_choices,&s->cuda_plans,
+                               m,n,P,&a,&b,&c,bq,budget,&ms,s->log)
+                              : gpu_required(m,n,P,a,b,c,bq>0,budget);
+            if(count<32){
+                shapes[count][0]=m; shapes[count][1]=n; costs[count++]=ms;
+            }
+            if(ms<=0) timed=0;
+            score+=ms;
             if(need>peak) peak=need;
             if(peak>budget) break;
         }
         int tiles=layout->nTiles;
         tiling_free(layout);
         free(layout);
-        if(peak<=budget){
-            char msg[256];
-            snprintf(msg,sizeof msg,"CUDA auto: %zu MiB free, %zu MiB budget, %zu MiB estimated peak; %d tile(s), max side %d, padding %d\n",
-                     available/mib,budget/mib,(peak+mib-1)/mib,tiles,(int)side,
-                     tiles==1 ? 0 : s->tiling_padding);
-            fprintf(s->log,"%s",msg);
-            if(s->verbosity>0) fprintf(stderr,"%s",msg);
-            fflush(s->log);
-            return tiles==1 ? 0 : (int)side;
+        if(peak>budget){
+            fprintf(s->log,"CUDA rejected %d tile(s): over budget or unsupported FFT\n",tiles);
+            continue;
         }
-        fprintf(s->log,"CUDA rejected %d tile(s): over budget or unsupported FFT\n",tiles);
+        // One forward/inverse pair per convolution, two convolutions per
+        // update. Require a 10% win before paying for extra seams and I/O.
+        if(!timed) score=0;
+        if(joint) fprintf(s->log,"CUDA joint trial: %d tile(s), %zu MiB peak, %.4f ms FFT/update%s\n",
+                          tiles,(peak+mib-1)/mib,2*score,timed?"":" (untimed fallback)");
+        if(!feasible || (score>0 && (best_score==0 || score<0.90*best_score))){
+            best_tiles=tiles; best_side=(int)side; best_peak=peak; best_score=score;
+        }
+        // Bound planning overhead even when a large number of splits fit.
+        feasible++;
+        if(!joint || feasible==2) break;
+    }
+    if(feasible){
+        char msg[256];
+        snprintf(msg,sizeof msg,"CUDA auto: %zu MiB free, %zu MiB budget, %zu MiB estimated peak; %d tile(s), max side %d, padding %d\n",
+                 available/mib,budget/mib,(best_peak+mib-1)/mib,best_tiles,best_side,
+                 best_tiles==1 ? 0 : s->tiling_padding);
+        fprintf(s->log,"%s",msg);
+        if(s->verbosity>0) fprintf(stderr,"%s",msg);
+        fflush(s->log);
+        return best_tiles==1 ? 0 : best_side;
     }
     fprintf(stderr,"CUDA: no safe XY layout found with %zu MiB free. Free GPU memory or use --method shb.\n",available/mib);
     exit(EXIT_FAILURE);
@@ -3125,6 +3159,7 @@ int dw_run(dw_opts * s)
 
 #ifdef DW_CUDA
     s->tiling_maxSize=original_limit;
+    s->cuda_layout_budget=0;
     gpu_release_plans(&s->cuda_plans);
 #endif
     if(s->verbosity > 1)

@@ -160,7 +160,9 @@ float * deconvolve_shb(float * restrict im,
     // Never change the period of a circular convolution. For weighted jobs
     // choose before allocating the PSF, initial guess or boundary mask.
     if(s->method==DW_METHOD_SHBCUDA && s->cuda_fft_auto && s->borderQuality>0)
-        gpu_choose_grid(&s->cuda_choices,&s->cuda_plans,M,N,P,&wM,&wN,&wP,s->log);
+        gpu_choose_grid(&s->cuda_choices,&s->cuda_plans,M,N,P,&wM,&wN,&wP,
+                        s->borderQuality,s->cuda_layout_budget?s->cuda_layout_budget:SIZE_MAX,
+                        NULL,s->log);
 #endif
     /* Total number of pixels */
     size_t wMNP = wM*wN*wP;
