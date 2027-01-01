@@ -6,6 +6,7 @@ unset DW_DISABLE_CUDA_CROP
 unset DW_DISABLE_CUDA_ASSEMBLY
 unset DW_DISABLE_CUDA_GLOBAL_BG DW_CUDA_GLOBAL_INIT
 unset DW_CUDA_WORK_BUFFER DW_CUDA_WEIGHTS
+unset DW_CUDA_PSF_SPECTRUM
 gpu=$(realpath "$1")
 cpu=$(realpath "${2:-$1}")
 tmp=$(mktemp -d)
@@ -26,6 +27,18 @@ for storage in separate shared; do
     done
     cmp "wide-$storage-dense.tif" "wide-$storage-packed.tif"
 done
+# Same FFT grid, different PSF storage: all output bits must survive.
+wide=(--method shbcuda --cuda-latest --iter 3 --float --threads 2 --verbose 0 --bq 2 wide.tif psf.tif)
+DW_CUDA_PSF_SPECTRUM=packed "$gpu" --out spectrum.tif "${wide[@]}"
+grep -q '^CUDA PSF spectrum: packed ' spectrum.tif.log.txt
+cmp wide-shared-packed.tif spectrum.tif
+DW_CUDA_PSF_SPECTRUM=packed "$gpu" --cuda-fft-auto --out spectrum-auto.tif "${wide[@]}"
+grep -q '^CUDA spectrum timing:' spectrum-auto.tif.log.txt
+grep -q '^CUDA FFT resident spectrum:' spectrum-auto.tif.log.txt
+# Explicit separate storage must not be overridden by a packed probe.
+DW_CUDA_PSF_SPECTRUM=packed DW_CUDA_WORK_BUFFER=separate "$gpu" --out ordinary.tif "${wide[@]}"
+grep -q '^CUDA packed spectrum unavailable' ordinary.tif.log.txt
+cmp wide-separate-dense.tif ordinary.tif
 for q in 0 1 2; do
     args=(--iter 12 --float --threads 2 --verbose 0 --bq "$q" image.tif psf.tif)
     "$cpu" --method shb --out "cpu$q.tif" "${args[@]}"

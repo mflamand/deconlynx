@@ -2911,7 +2911,7 @@ static i64 expanded_dim(i64 m,i64 k,int bq)
     return m+(bq==1 ? (k+1)/2 : k-1);
 }
 
-static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
+static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,float *psf,
                        i64 pM,i64 pN,i64 pP)
 {
     const size_t mib=1024*1024,available=gpu_free_bytes();
@@ -2969,9 +2969,38 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
             double ms=0;
             // Check every candidate's actual cuFFT scratch, not just the
             // minimum grid: a padded plan can require less temporary space.
-            size_t need=joint ? gpu_choose_grid(&s->cuda_choices,&s->cuda_plans,
+            const char *mode=getenv("DW_CUDA_PSF_SPECTRUM");
+            if(mode && *mode && strcmp(mode,"auto") && strcmp(mode,"dense") && strcmp(mode,"packed")){
+                fprintf(stderr,"DW_CUDA_PSF_SPECTRUM must be auto, dense or packed\n");
+                exit(EXIT_FAILURE);
+            }
+            // A measured plan depends on the actual normalized optics, not
+            // just a shape. Never reuse it for another tile or a host PSF.
+            int eligible=parts==1 && bq>0 && !s->fulldump &&
+                !getenv("DW_DISABLE_CUDA_PSF") && !getenv("DW_DISABLE_PSF_CACHE") &&
+                !getenv("DW_DISABLE_TILE_CACHE") && !getenv("DW_DISABLE_WEIGHT_CACHE") &&
+                (!mode || strcmp(mode,"dense"));
+            int force=eligible && mode && !strcmp(mode,"packed");
+            size_t need=SIZE_MAX;
+            if(!force) need=joint ? gpu_choose_grid(&s->cuda_choices,&s->cuda_plans,
                                m,n,P,&a,&b,&c,bq,budget,&ms,s->log,NULL)
                               : gpu_fixed_grid(NULL,m,n,P,a,b,c,bq>0,budget,NULL);
+            if(eligible && need>budget){
+                float *copy=fim_copy(psf,u*v*w);
+                fim_normalize_sum1(copy,u,v,w);
+                dw_psf_key optics={copy,u,v,w};
+                need=gpu_try_spectrum(&s->cuda_plans,m,n,P,a,b,c,bq,joint,optics,budget,&ms,s->log);
+                // Use these exact normalized bytes, not a second parallel
+                // reduction in a possibly different floating-point order.
+                if(need<=budget) memcpy(psf,copy,sizeof(float)*u*v*w);
+                fim_free(copy);
+                if(force && need>budget){
+                    fprintf(s->log,"CUDA packed spectrum unavailable; retrying ordinary layout\n");
+                    need=joint ? gpu_choose_grid(&s->cuda_choices,&s->cuda_plans,
+                                m,n,P,&a,&b,&c,bq,budget,&ms,s->log,NULL)
+                               : gpu_fixed_grid(NULL,m,n,P,a,b,c,1,budget,NULL);
+                }
+            }
             if(count<32){
                 shapes[count][0]=m; shapes[count][1]=n; costs[count++]=ms;
             }
@@ -3274,7 +3303,10 @@ int dw_run(dw_opts * s)
                          s);// settings
         fim_free(psf);
     } else {
-        fim_normalize_sum1(psf, pM, pN, pP);
+#ifdef DW_CUDA
+        if(!automatic || !gpu_has_spectrum(s->cuda_plans))
+#endif
+            fim_normalize_sum1(psf, pM, pN, pP);
         if(s->flatfieldFile != NULL)
         {
             flatfieldCorrection(s, im, M, N, P);

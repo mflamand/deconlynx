@@ -35,6 +35,12 @@ typedef struct {
     const float *data;
     int64_t m,n,p;
 } dw_psf_key;
+/* Try actual combined cache allocations for a whole image only. A fitting
+ * plan stays resident until the SHB call; a failed trial leaves no storage. */
+size_t gpu_try_spectrum(dw_gpu_plans **,int64_t,int64_t,int64_t,
+                        int64_t,int64_t,int64_t,int,int,dw_psf_key,
+                        size_t,double *,FILE *);
+int gpu_has_spectrum(const dw_gpu_plans *);
 int gpu_psf_hit(const dw_gpu_plans *,int64_t,int64_t,int64_t,dw_psf_key);
 size_t gpu_free_bytes(void);
 /* NULL slot for preflight; otherwise reuse or recheck the live fixed grid. */

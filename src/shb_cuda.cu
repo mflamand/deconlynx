@@ -1,5 +1,6 @@
 #include "shb_cuda.h"
 #include <cuda_runtime.h>
+#include "psf_spectrum.cuh"
 #include <cufft.h>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,8 @@ struct dw_gpu {
     size_t weight_bytes;
     bool packed;
     cufftComplex *psf,*spectrum;
+    psf_cache::view compressed;
+    size_t spectrum_bytes;
     cufftHandle forward,inverse;
     double *error;
 };
@@ -351,9 +354,14 @@ void gpu_assembly_finish(dw_assembly *a,const char *path)
 
 static void free_tile(dw_gpu *g);
 
+int gpu_has_spectrum(const dw_gpu_plans *plans)
+{
+    return plans && plans->tile && plans->tile->compressed.words;
+}
 int gpu_psf_hit(const dw_gpu_plans *plans,int64_t a,int64_t b,int64_t c,dw_psf_key k)
 {
-    if(!plans || !plans->psf || plans->a!=a || plans->b!=b || plans->c!=c)
+    if(!plans || (!plans->psf && !gpu_has_spectrum(plans)) ||
+       plans->a!=a || plans->b!=b || plans->c!=c)
         return 0;
     int device;
     CUDA(cudaGetDevice(&device));
@@ -370,8 +378,8 @@ void gpu_release_plans(dw_gpu_plans **slot)
     CUDA(cudaGetDevice(&device));
     if(device!=p->device) CUDA(cudaSetDevice(p->device));
     free_tile(p->tile);
-    FFT(cufftDestroy(p->forward));
-    FFT(cufftDestroy(p->inverse));
+    if(p->forward) FFT(cufftDestroy(p->forward));
+    if(p->inverse) FFT(cufftDestroy(p->inverse));
     if(p->scratch) CUDA(cudaFree(p->scratch));
     CUDA(cudaFree(p->psf));
     delete[] p->key.data;
@@ -394,7 +402,7 @@ size_t gpu_fixed_grid(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
                bool(g->weight)==bool(weighted) &&
                (mode==AUTO_WORK || bool(g->row_extra)==(mode==SHARED_WORK))){
                 *shared=(g->row_extra!=0) | (g->packed?packed_bit:0);
-                return g->required+(g->packed?weight_cap(g->total):g->weight_bytes);
+                return g->required+(g->packed && !g->compressed.words?weight_cap(g->total):g->weight_bytes);
             }
         }
         gpu_release_plans(slot);
@@ -724,6 +732,17 @@ size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
                      int64_t m,int64_t n,int64_t p,int64_t *a,int64_t *b,int64_t *c,
                      int bq,size_t cap,double *timing,FILE *log,int *shared)
 {
+    // This is a live, single-image plan, not a shape-only FFT cache hit.
+    if(!timing && slot && gpu_has_spectrum(*slot)){
+        auto g=(*slot)->tile;
+        if(g->m==m && g->n==n && g->p==p && g->required+g->weight_bytes<=cap){
+            *a=g->a; *b=g->b; *c=g->c;
+            if(shared) *shared=packed_bit|shared_bit;
+            fprintf(log,"CUDA FFT resident spectrum: %dx%dx%d\n",g->a,g->b,g->c);
+            return g->required+g->weight_bytes;
+        }
+        gpu_release_plans(slot);
+    }
     auto mode=weight_mode();
     // A preflight winner must survive execution and repeated tiles. Do not
     // release a resident packed tile to retry an already rejected dense grid.
@@ -743,7 +762,7 @@ size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
     return bytes;
 }
 
-static void prepare_weights(dw_gpu &g);
+static bool prepare_weights(dw_gpu &g,size_t limit=SIZE_MAX);
 
 // A normalized PSF has a positive peak. For positive floats the unsigned
 // bit pattern preserves ordering. Complementing the index selects the first
@@ -854,6 +873,10 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     // Both a hit and a cuFFT miss have no host spectrum. Only an actual
     // hit permits reuse of the boundary weights for this tile.
     bool weights=weighted && buffers && psf_hit && !std::getenv("DW_DISABLE_WEIGHT_CACHE");
+    if(gpu_has_spectrum(plans) && !weights){
+        fprintf(stderr,"CUDA: prepared spectrum does not match the execution PSF or layout\n");
+        exit(EXIT_FAILURE);
+    }
     if(!buffers){
         free_tile(g);
         plans->tile=g=new dw_gpu{};
@@ -917,11 +940,14 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
         if(log) fprintf(log,"PSF transform: %s\n",psf ? "FFTW" : "cuFFT");
         if(log) fprintf(log,"PSF device setup: %.6f s\n",
             std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
-    } else if(!plans->psf){
+    } else if(!plans->psf && !gpu_has_spectrum(plans)){
         fprintf(stderr,"CUDA: PSF cache invalidated before use\n");
         exit(EXIT_FAILURE);
     }
     g->psf=plans->psf;
+    if(log && g->compressed.words)
+        fprintf(log,"CUDA PSF spectrum: packed %zu bytes (dense %zu bytes)\n",
+                g->spectrum_bytes,sizeof(cufftComplex)*size_t(g->freq));
     if(profile) CUDA(cudaStreamSynchronize(0));
     gpu_profile_mark(profile,"psf");
     if(weighted && !weights) prepare_weights(*g);
@@ -981,7 +1007,7 @@ __global__ void multiply(dw_gpu g,bool adjoint)
 {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=g.freq) return;
-    cufftComplex h=g.psf[i],z=g.spectrum[i];
+    cufftComplex h=g.compressed.words?psf_cache::load(g.compressed,i):g.psf[i],z=g.spectrum[i];
     // The adjoint correlates with the PSF: conjugate a local copy so later
     // forward convolutions and neighboring tiles see the original spectrum.
     if(adjoint) h.y=-h.y;
@@ -1084,7 +1110,7 @@ static void release_weights(dw_gpu &g)
     g.weight_bytes=0;
 }
 
-static void prepare_weights(dw_gpu &g)
+static bool prepare_weights(dw_gpu &g,size_t limit)
 {
     int grid=blocks(g.total);
     make_mask<<<grid,threads>>>(g);
@@ -1092,11 +1118,17 @@ static void prepare_weights(dw_gpu &g)
     convolve(g,g.work,true);
     invert_weights<<<grid,threads>>>(g);
     CUDA(cudaGetLastError());
-    if(!g.packed) return;
+    if(!g.packed) return true;
     // A changed PSF invalidates the old stream, even on an identical grid.
     release_weights(g);
     int n=1+(g.total-1)/group_size;
-    alloc(g.minimum,n); alloc(g.offset,n+1);
+    // A trial must reject the grid rather than silently streaming weights:
+    // this is the actual remaining capacity after packing the spectrum.
+    if(limit!=SIZE_MAX){
+        if((2ull*n+2)*sizeof(unsigned)>limit ||
+           cudaMalloc(&g.minimum,4ull*n)!=cudaSuccess ||
+           cudaMalloc(&g.offset,4ull*(n+1))!=cudaSuccess) return false;
+    } else { alloc(g.minimum,n); alloc(g.offset,n+1); }
     measure_weights<<<blocks(n*32),threads>>>(g);
     CUDA(cudaGetLastError());
     std::vector<unsigned> offsets(n+1);
@@ -1110,7 +1142,8 @@ static void prepare_weights(dw_gpu &g)
     offsets[n]=words;
     // One sentinel word makes the final two-word funnel read safe.
     g.weight_bytes=4ull*(size_t(words)+2ull*n+2);
-    if(g.weight_bytes>weight_cap(g.total)){
+    if(g.weight_bytes>limit) return false;
+    if(limit==SIZE_MAX && g.weight_bytes>weight_cap(g.total)){
         // Irregular PSFs can defeat compression. Keep the exact floats in
         // host RAM and upload bounded chunks, never consume the 7% reserve.
         release_weights(g);
@@ -1120,13 +1153,142 @@ static void prepare_weights(dw_gpu &g)
                           pitch,size_t(g.b)*g.c,cudaMemcpyDeviceToHost));
         g.weight_bytes=weight_cap(g.total);
         alloc(g.weight,g.weight_bytes/sizeof(float));
-        return;
+        return true;
     }
     CUDA(cudaMemcpy(g.offset,offsets.data(),4ull*(n+1),cudaMemcpyHostToDevice));
-    alloc(g.weight,size_t(words)+1);
+    if(limit==SIZE_MAX) alloc(g.weight,size_t(words)+1);
+    else if(cudaMalloc(&g.weight,4ull*(size_t(words)+1))!=cudaSuccess) return false;
     CUDA(cudaMemset(g.weight,0,4ull*(size_t(words)+1)));
     pack_weights<<<grid,threads>>>(g);
     CUDA(cudaGetLastError());
+    return true;
+}
+
+// Probe the same out-of-place PSF transform and in-place mask transform
+// used for reconstruction. The disposable prev estimate holds the padded
+// spatial PSF; spectrum holds its dense FFT until packing is complete.
+// A failed candidate owns everything through slot, never a second tile.
+static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key key,
+                             size_t cap,bool keep,FILE *log)
+{
+    gpu_release_plans(slot);
+    if(d.x<key.m || d.y<key.n || d.z<key.p || d.x>INT_MAX/d.y/d.z)
+        return SIZE_MAX;
+    size_t total=d.volume(), freq=size_t(d.x/2+1)*d.y*d.z;
+    size_t dense=freq*sizeof(cufftComplex);
+    size_t base=buffer_bytes(input.volume(),total,freq,false,true)-dense;
+    size_t tables=psf_cache::table_bytes(unsigned(freq))+8*((total+127)/128)+8;
+    size_t live=dw_cuda_budget(gpu_free_bytes());
+    if(live<cap) cap=live;
+    if(base+tables>cap) return SIZE_MAX;
+    auto plans=*slot=new dw_gpu_plans{};
+    CUDA(cudaGetDevice(&plans->device));
+    plans->a=d.x; plans->b=d.y; plans->c=d.z;
+    auto reject=[&](){
+        (void)cudaGetLastError();
+        gpu_release_plans(slot);
+        return SIZE_MAX;
+    };
+    // Query scratch before plan_pair allocates it, even on awkward grids.
+    size_t need=compact_required(input.x,input.y,input.z,d.x,d.y,d.z,0,SIZE_MAX);
+    if(need==SIZE_MAX || need-dense+tables>cap) return reject();
+    if(!plan_pair(plans->forward,plans->inverse,plans->scratch,d.z,d.y,d.x,
+                  keep?log:nullptr,&plans->scratch_bytes)) return reject();
+    base+=plans->scratch_bytes;
+    if(base+tables>cap) return reject();
+    auto g=plans->tile=new dw_gpu{};
+    g->a=d.x; g->b=d.y; g->c=d.z;
+    g->m=input.x; g->n=input.y; g->p=input.z;
+    g->total=int(total); g->freq=int(freq);
+    g->packed=true; g->row_extra=2-(d.x&1);
+    g->forward=plans->forward; g->inverse=plans->inverse;
+    if(cudaMalloc(&g->prev,4*total)!=cudaSuccess ||
+       cudaMalloc(&g->spectrum,dense)!=cudaSuccess ||
+       cudaMalloc(&g->error,sizeof(double))!=cudaSuccess) return reject();
+    g->work=g->prev;
+    transform_psf(*g,key,g->spectrum);
+    g->work=reinterpret_cast<float *>(g->spectrum);
+    // Limit the actual encoded bytes, not a presumed compression ratio.
+    // Never keep an expanded spectrum in preference to the dense path.
+    size_t room=cap-base;
+    cudaError_t status=psf_cache::pack(g->spectrum,unsigned(freq),room<dense?room:dense-1,
+                                       g->compressed,g->spectrum_bytes);
+    if(status!=cudaSuccess){
+        fprintf(log,"CUDA spectrum rejected: %dx%dx%d (%s)\n",
+                d.x,d.y,d.z,cudaGetErrorString(status));
+        return reject();
+    }
+    g->required=base+g->spectrum_bytes;
+    bool fit=prepare_weights(*g,cap-g->required);
+    fprintf(log,"CUDA spectrum %s: %dx%dx%d PSF %zu weights %zu total %zu budget %zu %s\n",
+            keep?"selection":"trial",d.x,d.y,d.z,g->spectrum_bytes,g->weight_bytes,
+            g->required+g->weight_bytes,cap,fit?"fit":"rejected");
+    if(!fit) return reject();
+    size_t amount=g->required+g->weight_bytes;
+    if(!keep){
+        gpu_release_plans(slot);
+        return amount;
+    }
+    // Reserve the rest now so a failed allocation still permits tiling.
+    if(cudaMalloc(&g->x,4*total)!=cudaSuccess ||
+       cudaMalloc(&g->image,4*input.volume())!=cudaSuccess) return reject();
+    size_t n=size_t(key.m)*key.n*key.p;
+    auto copy=new float[n];
+    std::memcpy(copy,key.data,n*sizeof(float));
+    plans->key={copy,key.m,key.n,key.p};
+    return amount;
+}
+
+size_t gpu_try_spectrum(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
+                        int64_t a,int64_t b,int64_t c,int bq,int tune,dw_psf_key key,
+                        size_t cap,double *timing,FILE *log)
+{
+    if(policy()==SEPARATE_WORK || weight_mode()==DENSE_WEIGHTS ||
+       !key.data || key.m<1 || key.n<1 || key.p<1 ||
+       a<1 || b<1 || c<1 || a>INT_MAX/b/c) return SIZE_MAX;
+    grid input{int(m),int(n),int(p)},base{int(a),int(b),int(c)};
+    *timing=0;
+    if(!tune) return spectrum_trial(slot,input,base,key,cap,true,log);
+    // Measure each PSF rather than trusting shape-only disk records. FFT
+    // depth changes low bits substantially. BQ1 must keep its axial period.
+    std::vector<grid> candidates;
+    auto add=[&](grid d){
+        if(d.x>INT_MAX/d.y/d.z || d.volume()>base.volume()*120/100) return;
+        for(auto other:candidates) if(d==other) return;
+        candidates.push_back(d);
+    };
+    add(base);
+    for(int prime:{11,7,5,3}){
+        int x=smooth_length(base.x,prime,4),y=smooth_length(base.y,prime,4);
+        add({x,y,base.z});
+        if(bq==2){
+            int z=smooth_length(base.z,7,1);
+            add({x,y,smooth_length(base.z,13,1)});
+            add({x,y,z});
+            add({base.x,base.y,z});
+        }
+    }
+    grid best{};
+    size_t smallest=SIZE_MAX;
+    double fastest=0;
+    struct result {grid d;size_t bytes;double ms;};
+    std::vector<result> fits;
+    for(grid d:candidates){
+        size_t bytes=spectrum_trial(slot,input,d,key,cap,false,log);
+        if(bytes==SIZE_MAX) continue;
+        double ms=pair_ms(d,true);
+        if(ms<=0) continue;
+        if(!fastest || ms<fastest) fastest=ms;
+        fits.push_back({d,bytes,ms});
+        fprintf(log,"CUDA spectrum timing: %dx%dx%d %.4f ms/pair\n",d.x,d.y,d.z,ms);
+    }
+    // Within timing noise prefer more headroom. Do not retain the old
+    // candidate while measuring the next: both cannot fit simultaneously.
+    for(auto r:fits) if(r.ms<=fastest*1.02 && r.bytes<smallest){
+        smallest=r.bytes; best=r.d; *timing=r.ms;
+    }
+    if(smallest==SIZE_MAX) return SIZE_MAX;
+    return spectrum_trial(slot,input,best,key,cap,true,log);
 }
 
 // The padded exterior has no observations. Write zero there on every pass
@@ -1247,6 +1409,7 @@ static void free_tile(dw_gpu *g)
     CUDA(cudaFree(g->prev));
     if(!g->row_extra) CUDA(cudaFree(g->work)); // Otherwise spectrum owns it.
     release_weights(*g);
+    psf_cache::release(g->compressed);
     CUDA(cudaFree(g->spectrum));
     CUDA(cudaFree(g->error));
     delete g;

@@ -290,6 +290,32 @@ explicit tile size, BQ, background and iteration convention in both runs.
 
 ## GPU workspace and boundary weights
 
+### Lossless PSF spectrum
+
+For automatic layouts with BQ 1 or 2, the planner first tries the ordinary
+FP32 spectrum. If the whole image would otherwise require tiling, it tries
+shared work storage plus **both** packed caches. It computes the actual
+normalized PSF transform and mask on each candidate grid, including index
+and guard bytes in the same live VRAM budget. No host streaming is used
+for this trial. If nothing fits, ordinary XY tiling remains available.
+
+With `--cuda-fft-auto`, only measured fits are timed; among candidates
+within 2% of the fastest FFT time, the lower-memory grid wins. The winning
+plan is rebuilt and reserved before reading the input. Compressed choices
+are not saved in the shape-only disk cache: a different PSF can have a
+different encoded size. Without tuning the same check uses the fixed grid.
+Setup can therefore take longer than a dense cache hit.
+
+`DW_CUDA_PSF_SPECTRUM=auto` is the default. Use `dense` to disable trials
+or `packed` to try them first, falling back to the ordinary planner if
+incompatible. Explicit tile sizes, BQ 0, a host PSF, disabled tile/weight/PSF
+caches, forced separate work or forced dense weights bypass compression.
+The packed format stores groups of 128 real and imaginary components
+separately, with eight-byte indexes. Multiplication decodes FP32 bits
+directly; changing FFT grids can still change a reconstruction.
+
+### Boundary weights
+
 For BQ 1 and 2, `DW_CUDA_WEIGHTS=auto` tries dense FP32 grids first,
 then lossless weights before increasing the tile count. Set it to
 `dense` or `packed` to restrict the planner for comparisons. BQ 0
