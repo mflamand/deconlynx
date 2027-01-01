@@ -9,7 +9,9 @@ The experimental `cuda-wsl` branch adds a CUDA/cuFFT implementation of SHB.
 With `--gpu`, DeconLynx selects CUDA, OpenCL or CPU before processing.
 On CUDA, it sizes tiles using available GPU memory. The optional
 [`--cuda-fft-auto` planner](#experimental-cuda-fft-tuning) compares FFT
-dimensions and separate versus shared work buffers. Different padding or tiles can change the
+dimensions and separate versus shared work buffers. CUDA can also use
+[lossless PSF and weight compression](#lossless-cuda-psf-and-weight-compression)
+to keep larger stacks untiled. Different padding or tiles can change the
 reconstruction, so leave tuning off when comparing against the original grid.
 
 ## Quick start
@@ -174,7 +176,7 @@ CUDA SHB can share the temporary real volume with its complex Fourier
 spectrum, saving one FP32 volume without changing the logical FFT size.
 Without FFT tuning, it prefers separate storage when it fits and tries
 shared storage before splitting the image. With `--cuda-fft-auto`, it
-chooses the fastest measured grid and storage combination for each shape
+compares measured grid and storage combinations for each shape
 in the first fitting layout. Smaller memory usage is not always faster.
 
 The default is `DW_CUDA_WORK_BUFFER=auto`. Set it to `shared` or
@@ -200,10 +202,64 @@ in reconstruction. Automatic sizing counts this buffer once and reserves
 estimated peak memory and cache hits. The fastest FFT pair need not give
 the fastest whole job, especially for short runs.
 
+### Lossless CUDA PSF and weight compression
+
+With automatic tile sizing and `--bq 1` or `--bq 2`, CUDA first tries
+ordinary FP32 storage, then packs the boundary weights if needed. If the
+whole stack still does not fit, it tries packing **both the PSF spectrum
+and the boundary weights** with a shared work buffer before splitting XY.
+The GPU decodes the original FP32 bits directly during multiplication and
+the SHB update. There is no FP16 conversion. Compression itself is lossless;
+choosing a different FFT grid or tile layout can still change the result.
+
+For the combined trial, the planner measures both caches on each candidate
+grid and includes their indexes, work buffers and cuFFT workspace in one
+budget, leaving 7% of free VRAM in reserve. With `--cuda-fft-auto`, it
+times only grids that fit and chooses the lowest-memory grid within 2% of
+the fastest FFT pair. Without tuning, it checks only the original grid.
+If no whole-volume grid fits, automatic tiling remains available.
+
+#### 92-plane Cy3 benchmark
+
+On an NVIDIA RTX PRO 4000 Blackwell (24 GB) running native Windows, CUDA
+completed **50 updates of a 2304 × 2304 × 92 stack untiled in 34.61 s**.
+This capacity test extended a 50-plane Cy3 stack by reflecting Z planes.
+The 93-plane test switched to four tiles with 192-pixel padding. Available
+VRAM, PSF and FFT dimensions affect the cutoff; 92 is not a fixed limit.
+
+Run the same settings with your own image and PSF. Leave `--tilesize`
+unset, since an explicit layout bypasses automatic PSF compression.
+
+```sh
+deconlynx --gpu --cuda-profile --cuda-latest --cuda-fft-auto --iter 50 --float --threads 10 --noplan --bq 2 --verbose 0 --out result.tif image.tif psf.tif
+```
+
+| 92-plane run | Measurement |
+|---|---:|
+| FFT grid | 2464 × 2464 × 168 |
+| PSF spectrum, dense → packed | 3,894 → 3,074 MiB |
+| Boundary weights, packed | 903 MiB |
+| GPU buffers and cuFFT workspace | 21,406 MiB |
+| Free VRAM after setup | 1,621 MiB |
+
+Check `CUDA auto:` for the tile count and `CUDA PSF spectrum:` and
+`CUDA weights:` for storage modes and device bytes. Both environment
+variables below default to `auto`; no extra switch is needed.
+
+| Environment variable | `dense` | `packed` |
+|---|---|---|
+| `DW_CUDA_WEIGHTS` | Require FP32 weights without packing | Request packed weights |
+| `DW_CUDA_PSF_SPECTRUM` | Disable PSF packing | Try both packed caches first, then fall back to ordinary planning |
+
+These settings do not change CPU or OpenCL processing. BQ 0 uses no
+boundary weights. See [CUDA storage and fallback details](CUDA-WSL.md#lossless-psf-spectrum).
+
 ### Persistent CUDA tuning cache
 
-With `--cuda-fft-auto`, subsequent processes reuse the winning grid, work
-buffer mode and measured pair time for each tile shape. The v2 key includes
+With `--cuda-fft-auto`, subsequent processes can reuse the winning grid,
+work buffer mode and measured pair time for ordinary spectrum storage.
+Packed PSF trials are measured again because different PSFs of the same
+shape can compress differently. The ordinary cache key includes
 the requested work buffer policy, GPU UUID,
 cuFFT and CUDA driver API versions, source dimensions, tile padding,
 boundary quality, tile dimensions and minimum FFT dimensions (including
