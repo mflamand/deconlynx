@@ -67,6 +67,14 @@ in blocks of at most 16 MiB. Discarding an unfinished handle clears its slot
 without writing partial output. An insufficient budget selects disk assembly
 before the first tile is processed.
 
+[`CompressedPsf`](src/psf_spectrum.cuh) is the tile's move-only owner of the
+index and bitstream. The kernel sees a read-only view, valid until the owner
+is reset or destroyed. Packing uses temporary buffers until the encode launch
+succeeds. Budget rejection releases the temporary index and leaves the dense
+input intact. The reported byte count includes the terminal index entry and
+the final guard word. Moving a cache transfers both allocations without a
+device copy. The owner must be destroyed on the allocating GPU.
+
 Run the independent ownership tests from the repository root on a CUDA GPU:
 
 ```bash
@@ -76,6 +84,8 @@ compute-sanitizer --tool memcheck --leak-check full /tmp/check_gpu_buffer
 nvcc -std=c++17 -arch=native util/check_cufft_plan.cu -lcufft -o /tmp/check_cufft_plan
 /tmp/check_cufft_plan
 compute-sanitizer --tool memcheck --leak-check full /tmp/check_cufft_plan
+nvcc -std=c++17 -arch=native util/check_psf_spectrum.cu -o /tmp/check_psf
+compute-sanitizer --tool memcheck --leak-check full /tmp/check_psf
 # Replace build-cuda with the CMake CUDA build directory for this GPU.
 nvcc -std=c++17 -arch=native util/check_gpu_assembly.cu build-cuda/libdw_cuda.a -lcufft -ldl -o /tmp/check_gpu_assembly
 compute-sanitizer --tool memcheck --leak-check full /tmp/check_gpu_assembly

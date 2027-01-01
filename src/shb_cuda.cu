@@ -54,7 +54,6 @@ struct dw_gpu {
     bool packed;
     cufftComplex *psf,*spectrum;
     psf_cache::view compressed;
-    size_t spectrum_bytes;
     cufftHandle forward,inverse;
     double *error;
 };
@@ -72,7 +71,8 @@ struct GpuTile {
     GpuBuffer<double> error;
     std::unique_ptr<float[]> host_weights;
 
-    ~GpuTile() { psf_cache::release(view.compressed); }
+    // Independent of boundary weights; replacing the tile releases both.
+    deconlynx::CompressedPsf compressed;
 };
 
 // Publish a borrowed pointer only after the allocation has succeeded.
@@ -1065,7 +1065,7 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     g->psf=plans->psf.data();
     if(log && g->compressed.words)
         fprintf(log,"CUDA PSF spectrum: packed %zu bytes (dense %zu bytes)\n",
-                g->spectrum_bytes,sizeof(cufftComplex)*size_t(g->freq));
+                ws.tile()->compressed.bytes(),sizeof(cufftComplex)*size_t(g->freq));
     if(profile) CUDA(cudaStreamSynchronize(0));
     gpu_profile_mark(profile,"psf");
     if(weighted && !weights) prepare_weights(*ws.tile());
@@ -1333,17 +1333,18 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
     // Limit the actual encoded bytes, not a presumed compression ratio.
     // Never keep an expanded spectrum in preference to the dense path.
     size_t room=cap-base;
-    cudaError_t status=psf_cache::pack(g->spectrum,unsigned(freq),room<dense?room:dense-1,
-                                       g->compressed,g->spectrum_bytes);
+    cudaError_t status=tile.compressed.pack(g->spectrum,unsigned(freq),room<dense?room:dense-1);
     if(status!=cudaSuccess){
         fprintf(log,"CUDA spectrum rejected: %dx%dx%d (%s)\n",
                 d.x,d.y,d.z,cudaGetErrorString(status));
         return reject();
     }
-    g->required=base+g->spectrum_bytes;
+    g->compressed=tile.compressed.view();
+    const size_t spectrum_bytes=tile.compressed.bytes();
+    g->required=base+spectrum_bytes;
     bool fit=prepare_weights(tile,cap-g->required);
     fprintf(log,"CUDA spectrum %s: %dx%dx%d PSF %zu weights %zu total %zu budget %zu %s\n",
-            keep?"selection":"trial",d.x,d.y,d.z,g->spectrum_bytes,g->weight_bytes,
+            keep?"selection":"trial",d.x,d.y,d.z,spectrum_bytes,g->weight_bytes,
             g->required+g->weight_bytes,cap,fit?"fit":"rejected");
     if(!fit) return reject();
     size_t amount=g->required+g->weight_bytes;
