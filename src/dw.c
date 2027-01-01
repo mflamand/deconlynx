@@ -2193,10 +2193,10 @@ static dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i6
         if(s->cuda_fft_auto && bq>0){
             double ms=0;
             need=gpu_choose_grid(&s->cuda_choices,&s->cuda_plans,m,n,p,&a,&b,&c,
-                                 bq,budget,&ms,s->log);
+                                 bq,budget,&ms,s->log,NULL);
             if(ms<=0) return NULL;
         } else {
-            need=gpu_required(m,n,p,a,b,c,bq>0,budget);
+            need=gpu_fixed_grid(NULL,m,n,p,a,b,c,bq>0,budget,NULL);
         }
         if(need>=budget) return NULL;
         if(need>peak) peak=need;
@@ -2970,8 +2970,8 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
             // Check every candidate's actual cuFFT scratch, not just the
             // minimum grid: a padded plan can require less temporary space.
             size_t need=joint ? gpu_choose_grid(&s->cuda_choices,&s->cuda_plans,
-                               m,n,P,&a,&b,&c,bq,budget,&ms,s->log)
-                              : gpu_required(m,n,P,a,b,c,bq>0,budget);
+                               m,n,P,&a,&b,&c,bq,budget,&ms,s->log,NULL)
+                              : gpu_fixed_grid(NULL,m,n,P,a,b,c,bq>0,budget,NULL);
             if(count<32){
                 shapes[count][0]=m; shapes[count][1]=n; costs[count++]=ms;
             }

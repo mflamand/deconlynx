@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Adaptive CUDA real/complex work storage
+
+- Share one real work volume with the complex FFT spectrum when useful.
+  Fixed grids try compact storage before splitting. FFT tuning benchmarks
+  both storage modes and caches the winning grid and mode together.
+- Set `DW_CUDA_WORK_BUFFER` to `auto` (default), `shared` or `separate`.
+  The v2 timing cache does not reuse pre-integration records.
+
 ### CUDA accuracy-first planning
 
 - Reserve 7% of free VRAM and stop at the first fitting XY layout, starting

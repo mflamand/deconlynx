@@ -158,10 +158,18 @@ float * deconvolve_shb(float * restrict im,
 #ifdef DW_CUDA
     // Never change the period of a circular convolution. For weighted jobs
     // choose before allocating the PSF, initial guess or boundary mask.
-    if(s->method==DW_METHOD_SHBCUDA && s->cuda_fft_auto && s->borderQuality>0)
-        gpu_choose_grid(&s->cuda_choices,&s->cuda_plans,M,N,P,&wM,&wN,&wP,
-                        s->borderQuality,s->cuda_layout_budget?s->cuda_layout_budget:SIZE_MAX,
-                        NULL,s->log);
+    int shared=0;
+    if(s->method==DW_METHOD_SHBCUDA){
+        size_t cap=s->cuda_layout_budget?s->cuda_layout_budget:SIZE_MAX;
+        size_t need=s->cuda_fft_auto && s->borderQuality>0 ?
+            gpu_choose_grid(&s->cuda_choices,&s->cuda_plans,M,N,P,&wM,&wN,&wP,
+                            s->borderQuality,cap,NULL,s->log,&shared) :
+            gpu_fixed_grid(&s->cuda_plans,M,N,P,wM,wN,wP,s->borderQuality>0,cap,&shared);
+        if(need==SIZE_MAX){
+            fprintf(stderr,"CUDA: no safe work buffer for this grid; reduce tile size or free VRAM\n");
+            exit(EXIT_FAILURE);
+        }
+    }
 #endif
     /* Total number of pixels */
     size_t wMNP = wM*wN*wP;
@@ -355,7 +363,7 @@ float * deconvolve_shb(float * restrict im,
     {
         if(s->cuda_profile) profile=gpu_profile_begin(s->log);
         gpu = gpu_start(M,N,P,wM,wN,wP,im,x,flat_value,s->borderQuality > 0,cK,
-                        key,hit,&s->cuda_plans,s->log,profile);
+                        key,hit,&s->cuda_plans,s->log,profile,shared);
         // Diagnostics read back the current estimate during iteration.
         // Normal CUDA output needs no padded host buffer.
         if(device_flat && (s->iterdump > 0 || s->tsv))

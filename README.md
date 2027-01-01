@@ -9,7 +9,7 @@ The experimental `cuda-wsl` branch adds a CUDA/cuFFT implementation of SHB.
 With `--gpu`, DeconLynx selects CUDA, OpenCL or CPU before processing.
 On CUDA, it sizes tiles using available GPU memory. The optional
 [`--cuda-fft-auto` planner](#experimental-cuda-fft-tuning) compares FFT
-dimensions and tile layouts. Different padding or tiles can change the
+dimensions and separate versus shared work buffers. Different padding or tiles can change the
 reconstruction, so leave tuning off when comparing against the original grid.
 
 ## Quick start
@@ -165,7 +165,23 @@ Split images use **192 pixels per side** at internal XY boundaries by
 default. Override with `--tilepad N`, including zero. CUDA tiles reuse
 the normalized, globally cropped PSF when the transform can represent it.
 With `--cuda-fft-auto`, each distinct shape is tested on the original grid
-and nearby VRAM-safe grids. The logged FFT cost includes repeated shapes.
+and nearby VRAM-safe grids in both feasible storage modes. The logged FFT
+cost includes repeated shapes.
+
+### Adaptive CUDA work buffer
+
+CUDA SHB can share the temporary real volume with its complex Fourier
+spectrum, saving one FP32 volume without changing the logical FFT size.
+Without FFT tuning, it prefers separate storage when it fits and tries
+shared storage before splitting the image. With `--cuda-fft-auto`, it
+chooses the fastest measured grid and storage combination for each shape
+in the first fitting layout. Smaller memory usage is not always faster.
+
+The default is `DW_CUDA_WORK_BUFFER=auto`. Set it to `shared` or
+`separate` to restrict the planner for comparisons. Look for
+`CUDA work buffer:` in the output log. For an isolated comparison,
+keep the same tile layout and omit `--cuda-fft-auto`. Neither option
+changes CPU or OpenCL storage. See [CUDA memory details](CUDA-WSL.md#adaptive-realcomplex-work-buffer).
 
 CUDA SHB uses the GPU for PSF padding, centering and the forward cuFFT
 even without `--cuda-fft-auto`. To compare with the earlier CPU FFTW
@@ -186,8 +202,9 @@ the fastest whole job, especially for short runs.
 
 ### Persistent CUDA tuning cache
 
-With `--cuda-fft-auto`, subsequent processes reuse the winning grid and
-measured pair time for each tile shape. The key includes the GPU UUID,
+With `--cuda-fft-auto`, subsequent processes reuse the winning grid, work
+buffer mode and measured pair time for each tile shape. The v2 key includes
+the requested work buffer policy, GPU UUID,
 cuFFT and CUDA driver API versions, source dimensions, tile padding,
 boundary quality, tile dimensions and minimum FFT dimensions (including
 effective PSF support). Cached decisions are not cuFFT plans or images.

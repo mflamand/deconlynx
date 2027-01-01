@@ -5,6 +5,7 @@ unset DW_DISABLE_CUDA DW_DISABLE_OPENCL DW_DISABLE_CUDA_PSF DW_DISABLE_CUDA_INIT
 unset DW_DISABLE_CUDA_CROP
 unset DW_DISABLE_CUDA_ASSEMBLY
 unset DW_DISABLE_CUDA_GLOBAL_BG DW_CUDA_GLOBAL_INIT
+unset DW_CUDA_WORK_BUFFER
 gpu=$(realpath "$1")
 cpu=$(realpath "${2:-$1}")
 tmp=$(mktemp -d)
@@ -20,6 +21,14 @@ for q in 0 1 2; do
     "$gpu" --method shbcuda --out "gpu$q.tif" "${args[@]}"
     grep -q '^PSF transform: cuFFT' "gpu$q.tif.log.txt"
     grep -q '^SHB initialization: CUDA flat' "gpu$q.tif.log.txt"
+    # Fixed-grid auto prefers separate when both fit. Compare the shared
+    # real/spectrum path for BQ 0, 1 and 2, including odd real strides.
+    grep -q '^CUDA work buffer: separate; saved 0 bytes' "gpu$q.tif.log.txt"
+    DW_CUDA_WORK_BUFFER=shared "$gpu" --method shbcuda --out "compact$q.tif" "${args[@]}"
+    awk '/^job:/ {n=substr($3,2)+0}
+         /^CUDA work buffer: shared;/ {if(n<=0 || $6!=4*n) exit 1; ok++}
+         END {if(ok!=1) exit 1}' "compact$q.tif.log.txt"
+    ./check "gpu$q.tif" "compact$q.tif"
     # A crop changes addresses, not arithmetic. Require exact voxel equality
     # against full readback for contiguous, partially and fully padded grids.
     DW_DISABLE_CUDA_CROP=1 "$gpu" --method shbcuda --out "padded$q.tif" "${args[@]}"
@@ -160,6 +169,20 @@ test "$(grep -c '^CUDA FFT cache hit:' joint.tif.log.txt)" -eq "$(grep -c '^job:
 grep -q '^CUDA FFT disk hit:' warm.tif.log.txt
 if grep -q '^CUDA FFT trial:' warm.tif.log.txt; then exit 1; fi
 ./check joint.tif warm.tif
+grep -q '^CUDA FFT trial: .*work=separate' joint.tif.log.txt
+grep -q '^CUDA FFT trial: .*work=shared' joint.tif.log.txt
+test "$(grep '^CUDA work buffer:' joint.tif.log.txt)" = "$(grep '^CUDA work buffer:' warm.tif.log.txt)"
+# Each policy has its own record. A forced mode must not inherit auto.
+for mode in separate shared; do
+    for pass in cold warm; do
+        file="$mode-$pass.tif"
+        DW_CUDA_WORK_BUFFER=$mode "$gpu" --method shbcuda --cuda-fft-auto --tilepad 5 --bq 2 --iter 12 --float --threads 2 --verbose 0 --out "$file" image.tif psf.tif
+        grep -q "^CUDA work buffer: $mode;" "$file.log.txt"
+    done
+    grep -q '^CUDA FFT trial:' "$mode-cold.tif.log.txt"
+    grep -q "^CUDA FFT disk hit: .*work=$mode" "$mode-warm.tif.log.txt"
+    ./check "$mode-cold.tif" "$mode-warm.tif"
+done
 # Corrupt only the temporary test cache. Invalid records must be replaced.
 for record in "$DW_CUDA_FFT_CACHE"/*.txt; do printf 'bad\n' > "$record"; done
 "$gpu" --method shbcuda --cuda-fft-auto --tilepad 5 --bq 2 --iter 12 --float --threads 2 --verbose 0 --out repair.tif image.tif psf.tif
@@ -183,6 +206,10 @@ test "$(grep -c 'Tile buffers: reused; weight cache: miss' fresh.tif.log.txt)" -
 for q in 0 2; do
     args=(--method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq "$q" --tilesize 40 --tilepad 5 image.tif psf.tif)
     "$gpu" --out "reuse$q.tif" "${args[@]}"
+    DW_CUDA_WORK_BUFFER=shared "$gpu" --out "alias$q.tif" "${args[@]}"
+    test "$(grep -c '^CUDA work buffer: shared;' "alias$q.tif.log.txt")" -eq 4
+    test "$(grep -c '^Tile buffers: reused' "alias$q.tif.log.txt")" -eq 2
+    ./check "reuse$q.tif" "alias$q.tif"
     DW_DISABLE_CUDA_ASSEMBLY=1 "$gpu" --out "disk$q.tif" "${args[@]}"
     ./check "reuse$q.tif" "disk$q.tif" | grep -Fx 'relative L2: 0'
     DW_DISABLE_TILE_CACHE=1 "$gpu" --out "new$q.tif" "${args[@]}"

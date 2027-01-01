@@ -29,7 +29,7 @@ void gpu_fft_image(dw_fft_choices **,int64_t,int64_t,int64_t,int);
 /* With a non-null timing result, preflight a shape against a layout budget.
  * Otherwise apply its cached choice at execution, checking live memory. */
 size_t gpu_choose_grid(dw_fft_choices **,dw_gpu_plans **,int64_t,int64_t,int64_t,
-                       int64_t *,int64_t *,int64_t *,int,size_t,double *,FILE *);
+                       int64_t *,int64_t *,int64_t *,int,size_t,double *,FILE *,int *shared);
 void gpu_release_plans(dw_gpu_plans **);
 typedef struct {
     const float *data;
@@ -37,10 +37,12 @@ typedef struct {
 } dw_psf_key;
 int gpu_psf_hit(const dw_gpu_plans *,int64_t,int64_t,int64_t,dw_psf_key);
 size_t gpu_free_bytes(void);
-size_t gpu_required(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int,size_t);
+/* NULL slot for preflight; otherwise reuse or recheck the live fixed grid. */
+size_t gpu_fixed_grid(dw_gpu_plans **,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+                      int,size_t,int *shared);
 dw_gpu *gpu_start(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
                   const float *,const float *,float flat_value,int,const void *,dw_psf_key,int psf_hit,
-                  dw_gpu_plans **,FILE *,dw_profile *);
+                  dw_gpu_plans **,FILE *,dw_profile *,int shared);
 double gpu_step(dw_gpu *,double,float,int,int,dw_profile *);
 void gpu_read(dw_gpu *,float *,int);
 void gpu_read_cropped(dw_gpu *,float *,int previous);

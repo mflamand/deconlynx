@@ -147,8 +147,8 @@ the output log for 'cuFFT plans: created' and 'cuFFT plans: reused'.
 
 ## PSF spectrum cache
 
-On a cache miss, CUDA uploads the compact PSF into the existing convolution
-scratch buffer. The first maximum in X-fastest order defines the origin.
+On a cache miss, CUDA temporarily stages the compact PSF in the destination
+PSF spectrum allocation. The first maximum in X-fastest order defines the origin.
 CUDA clears the real work buffer and scatters the samples into it, wrapping
 the shift against the padded FFT dimensions. The existing forward cuFFT plan
 writes directly to the cached spectrum before the scratch buffers are reused
@@ -260,12 +260,40 @@ Set `DW_DISABLE_CUDA_CROP=1` to download the padded result and crop on
 the CPU for comparison. Unset it to restore direct output. `--fulldump`
 always uses the padded route to preserve the full diagnostic image.
 
+## Adaptive real/complex work buffer
+
+The work spectrum and the real output of inverse transforms can share a
+single allocation. This is separate from sharing the cuFFT plan workspace.
+The estimate must survive for the multiplicative update, so the first
+forward transform still reads a separate packed estimate. The inverse,
+ratio, adjoint forward and final inverse can reuse the spectrum allocation.
+The cached PSF, weights and both estimates remain full precision.
+
+For a logical grid A x B x C the shared path saves 4*A*B*C bytes.
+In-place real rows use 2*(floor(A/2)+1) floats, one extra for odd A and
+two for even A. Only work accesses use that stride. Normalization, PSF
+centering, iteration buffers and readback keep their logical dimensions.
+
+- `DW_CUDA_WORK_BUFFER=auto` (default): prefer separate storage on a fixed
+  grid, then try shared storage before rejecting the layout.
+- `DW_CUDA_WORK_BUFFER=shared` or `separate`: restrict all shapes to that
+  mode. Explicit tile sizes still require enough live VRAM.
+- With `--cuda-fft-auto` and BQ 1 or 2, time each allowed, fitting
+  combination using one warm-up and three repetitions of both FFT pairs.
+  These trials omit the non-FFT kernels and disk I/O. The v2 cache stores
+  the grid and mode together and ignores earlier timing records.
+
+The `CUDA work buffer:` log reports bytes saved versus separate storage
+on the same grid. Different tuned grids can change rounding or boundary
+behavior. For a fixed-grid comparison, disable tuning and use the same
+explicit tile size, BQ, background and iteration convention in both runs.
+
 ## GPU workspace and boundary weights
 
 Each run keeps one tile workspace. Consecutive tiles reuse device allocations
-when the device, padded dimensions, original tile dimensions and weighted vs.
-unweighted mode match. The current image and initial estimate are uploaded
-each time; a device copy initializes the previous estimate. Scratch buffers
+when the device, padded dimensions, original tile dimensions, work buffer
+mode and weight mode match. The current image is uploaded and both estimates
+are reset for every tile. Scratch buffers
 are overwritten before use. The read-only boundary weights are reused only
 on a PSF cache hit with a matching workspace. Boundary quality 0 skips weights.
 Incompatible allocations are released before replacement. The final workspace
