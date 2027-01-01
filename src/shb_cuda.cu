@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include "gpu_buffer.hpp"
 #include "gpu_volume.hpp"
+#include "fft_layout.hpp"
 #include "volume.hpp"
 #include "gpu_assembly.hpp"
 #include <cerrno>
@@ -67,11 +68,8 @@ using deconlynx::VolumeShape;
 using deconlynx::VolumeView;
 using grid=VolumeShape; // The planner's grid is a logical real-space shape.
 
-// The reduced X axis is specific to R2C, not a property of every volume.
-static VolumeShape spectrum_shape(VolumeShape s)
-{
-    return {s.x/2+1,s.y,s.z};
-}
+using deconlynx::FftLayout;
+static_assert(sizeof(cufftComplex)==2*sizeof(float));
 
 // Roles swap each iteration, but the two allocations never change owners.
 // In shared mode real_work stays empty: work merely aliases spectrum.
@@ -195,13 +193,8 @@ size_t gpu_free_bytes(void)
     return available;
 }
 
-// One memory model for both the planner and the post-allocation profiler.
-// The two estimates, optional weights and cached PSF never alias work.
-static size_t buffer_bytes(size_t input,size_t total,size_t freq,bool weighted,bool shared)
-{
-    return sizeof(float)*(input+(3+int(weighted)-int(shared))*total)
-          +2*sizeof(cufftComplex)*freq+sizeof(double);
-}
+// FftLayout accounts for dense storage; compression policies below
+// replace only the corresponding dense terms with their measured sizes.
 enum work_policy { AUTO_WORK, SEPARATE_WORK, SHARED_WORK };
 // The C caller passes this opaque layout token back to gpu_start.
 constexpr int shared_bit=1, packed_bit=2, group_size=128;
@@ -238,8 +231,9 @@ static size_t compact_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b
                                int weighted,size_t budget,bool packed=false)
 {
     const auto padded=VolumeShape::from(a,b,c),input=VolumeShape::from(m,n,p);
-    if(!padded.fits_int() || !padded.contains(input)) return SIZE_MAX;
-    size_t bytes=buffer_bytes(input.volume(),padded.volume(),spectrum_shape(padded).volume(),weighted && !packed,true);
+    const FftLayout fft{input,padded};
+    size_t bytes=fft.buffer_bytes(weighted && !packed,true);
+    if(bytes==SIZE_MAX) return SIZE_MAX;
     if(packed) bytes+=weight_cap(padded.volume());
     if(bytes>budget) return bytes;
     size_t peak=0;
@@ -329,10 +323,11 @@ public:
         auto &g=tile_->view;
         g.m=input.x; g.n=input.y; g.p=input.z;
         g.a=shape_.x; g.b=shape_.y; g.c=shape_.z;
-        g.total=int(shape_.volume()); g.freq=int(spectrum_shape(shape_).volume());
+        const FftLayout fft{input,shape_};
+        g.total=int(fft.real.volume()); g.freq=int(fft.spectrum().volume());
         g.forward=forward(); g.inverse=inverse();
-        g.packed=packed; g.row_extra=shared?2-(g.a&1):0;
-        g.required=buffer_bytes(input.volume(),g.total,g.freq,false,shared)+scratch_bytes();
+        g.packed=packed; g.row_extra=fft.row_extra(shared);
+        g.required=fft.buffer_bytes(false,shared)+scratch_bytes();
         return *tile_;
     }
     static float *work_pointer(bool shared,cufftComplex *spectrum,float *separate)
@@ -343,7 +338,8 @@ public:
     {
         auto &t=*tile_;
         auto &g=t.view;
-        auto status=bind_volume(t.spectrum,g.spectrum,spectrum_shape(shape_));
+        const FftLayout fft{{g.m,g.n,g.p},shape_};
+        auto status=bind_volume(t.spectrum,g.spectrum,fft.spectrum());
         if(status!=cudaSuccess) return status;
         if(!g.row_extra){
             status=t.real_work.allocate(shape_);
@@ -743,7 +739,7 @@ static double time_pair(grid d,bool shared)
     double ms=0;
     if(trial.prepare(nullptr) &&
        bind_volume(real_storage,real,d)==cudaSuccess &&
-       bind_volume(frequency_storage,freq,spectrum_shape(d))==cudaSuccess &&
+       bind_volume(frequency_storage,freq,FftLayout{d,d}.spectrum())==cudaSuccess &&
        cudaMemset(real,0,real_storage.bytes())==cudaSuccess){
         // Mirror the SHB update: the estimate stays packed and read-only.
         // Only the inverse results and the adjoint input can alias spectrum.
@@ -780,7 +776,7 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
 {
     if(timing) *timing=0;
     auto input=grid::from(m,n,p),base=grid::from(*a,*b,*c);
-    if(!base.fits_int() || !base.contains(input)) return SIZE_MAX;
+    if(!FftLayout{input,base}.valid()) return SIZE_MAX;
     int device;
     CUDA(cudaGetDevice(&device));
     if(!*cache) *cache=new dw_fft_choices{};
@@ -842,7 +838,7 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
         bool compact=winner%2;
         if(d.volume()<=base.volume()*120/100){
             size_t need=compact_required(m,n,p,d.x,d.y,d.z,1,limit,packed);
-            size_t extra=compact?0:d.volume()*sizeof(float);
+            size_t extra=compact?0:FftLayout{input,d}.real_bytes();
             if(need<=limit && extra<=limit-need){
                 need+=extra;
                 if(timing) *timing=saved_ms;
@@ -864,7 +860,7 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
         for(int k=0;k<2;k++){
             bool compact=k!=0;
             if(!allowed(compact)) continue;
-            size_t extra=compact?0:d.volume()*sizeof(float);
+            size_t extra=compact?0:FftLayout{input,d}.real_bytes();
             size_t bytes=minimum>SIZE_MAX-extra?SIZE_MAX:minimum+extra;
             if(bytes>limit){
                 if(bytes<next_limit) next_limit=bytes;
@@ -1008,7 +1004,8 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
         exit(EXIT_FAILURE);
     }
     const auto padded=VolumeShape::from(a,b,c),input=VolumeShape::from(m,n,p);
-    if(!padded.fits_int() || !padded.contains(input)){
+    const FftLayout fft{input,padded};
+    if(!fft.valid()){
         fprintf(stderr,"CUDA: unsupported padded volume; use smaller tiles\n");
         exit(EXIT_FAILURE);
     }
@@ -1079,10 +1076,10 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
         std::memcpy(copy,key.data,count*sizeof(float));
         plans->key={copy,key.m,key.n,key.p};
         auto start=std::chrono::steady_clock::now();
-        if(!plans->psf) CUDA(plans->psf.allocate(spectrum_shape(padded)));
+        if(!plans->psf) CUDA(plans->psf.allocate(fft.spectrum()));
         if(psf)
             CUDA(plans->psf.upload(VolumeView<const cufftComplex>::contiguous(
-                static_cast<const cufftComplex *>(psf),spectrum_shape(padded),g->freq)));
+                static_cast<const cufftComplex *>(psf),fft.spectrum(),g->freq)));
         else
             transform_psf(*g,key,plans->psf.data());
         if(log) fprintf(log,"PSF transform: %s\n",psf ? "FFTW" : "cuFFT");
@@ -1328,11 +1325,12 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
                              size_t cap,bool keep,FILE *log)
 {
     gpu_release_plans(slot);
-    if(!d.fits_int() || !d.contains(input) || d.x<key.m || d.y<key.n || d.z<key.p)
+    const FftLayout fft{input,d};
+    if(!fft.valid() || d.x<key.m || d.y<key.n || d.z<key.p)
         return SIZE_MAX;
-    size_t total=d.volume(), freq=spectrum_shape(d).volume();
-    size_t dense=freq*sizeof(cufftComplex);
-    size_t base=buffer_bytes(input.volume(),total,freq,false,true)-dense;
+    size_t total=d.volume(), freq=fft.spectrum().volume();
+    size_t dense=fft.spectrum_bytes();
+    size_t base=fft.buffer_bytes(false,true)-dense;
     size_t tables=psf_cache::table_bytes(unsigned(freq))+8*((total+127)/128)+8;
     size_t live=dw_cuda_budget(gpu_free_bytes());
     if(live<cap) cap=live;
@@ -1399,7 +1397,7 @@ size_t gpu_try_spectrum(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
     auto input=grid::from(m,n,p),base=grid::from(a,b,c);
     if(policy()==SEPARATE_WORK || weight_mode()==DENSE_WEIGHTS ||
        !key.data || key.m<1 || key.n<1 || key.p<1 ||
-       !base.fits_int() || !base.contains(input)) return SIZE_MAX;
+       !FftLayout{input,base}.valid()) return SIZE_MAX;
     *timing=0;
     if(!tune) return spectrum_trial(slot,input,base,key,cap,true,log);
     // Measure each PSF rather than trusting shape-only disk records. FFT

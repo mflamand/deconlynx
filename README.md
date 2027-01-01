@@ -180,6 +180,22 @@ nvcc -std=c++17 -arch=native util/check_gpu_volume.cu -o /tmp/check_gpu_volume
 compute-sanitizer --tool memcheck --leak-check full /tmp/check_gpu_volume
 ```
 
+### CUDA FFT layout
+
+[`FftLayout`](src/fft_layout.hpp) describes the input and padded real grid
+without owning storage. The planner and workspace use the same X-fastest
+spectrum shape, `(floor(X/2)+1, Y, Z)`. When real work borrows the spectrum,
+each row has one extra float for odd X or two for even X. The input and
+estimates stay packed.
+
+`buffer_bytes` counts the input, two estimates, optional separate real work,
+optional dense weights, two complex spectra and the error scalar. This is
+not peak VRAM: the planner adds shared cuFFT scratch and substitutes packed
+weights or a compressed PSF where applicable. Invalid grids return `SIZE_MAX`.
+
+Check the layout rules without a GPU:
+`c++ -std=c++17 -fsyntax-only util/check_fft_layout.cpp`.
+
 ## Native Windows build with LLVM 23
 
 The tested Windows x64 build uses LLVM 23.1.7. The
