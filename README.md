@@ -86,6 +86,40 @@ Keep the allocating GPU current during cleanup. See the
 [ownership tests and Compute Sanitizer commands](CUDA-WSL.md#cuda-buffer-ownership-on-cpp-core)
 and the [CUDA regression suite](util/check_cuda.sh) for validation.
 
+## Volume shapes and borrowed views
+
+[`VolumeShape` and `VolumeView<T>`](src/volume.hpp) share the same X-fastest
+layout in host C++20 and CUDA C++17. Neither type owns memory. A shape
+describes logical dimensions, while a view also records where each row and
+slice starts in the backing allocation.
+
+```cpp
+using namespace deconlynx;
+float storage[8 * 6 * 4]{};
+auto full = VolumeView<float>::contiguous(storage, {8, 6, 4}, 192);
+auto roi = full.subview(1, 2, 0, {4, 3, 2});
+if (roi) roi(0, 0, 1) = 1.0f;  // storage[65], not a packed 4 x 3 slice
+```
+
+- Use `VolumeShape::from(x,y,z)` before narrowing external dimensions.
+  Invalid or overflowing counts return zero. `fits_int()` separately checks
+  the signed index limit used by the SHB kernels.
+- Pass capacity and strides in **elements**, not bytes. View factories return
+  an empty view on invalid bounds. Check the view before indexing: per-voxel
+  access is unchecked. Use `as_const()` for read-only access.
+- A crop retains its parent's strides and never copies voxels. The backing
+  allocation must remain alive and accessible on the calling CPU or GPU.
+  CUDA tile blending and cropped readback use the same low-corner view of
+  the current SHB estimate, rebuilt after pointer swaps.
+
+Run the [volume tests](util/check_volume.cpp) from the repository root:
+
+```bash
+c++ -std=c++20 util/check_volume.cpp -o /tmp/check_volume && /tmp/check_volume
+nvcc -std=c++17 -arch=native -x cu util/check_volume.cpp -o /tmp/check_volume_cuda
+compute-sanitizer --tool memcheck --leak-check full /tmp/check_volume_cuda
+```
+
 ## Native Windows build with LLVM 23
 
 The tested Windows x64 build uses LLVM 23.1.7. The

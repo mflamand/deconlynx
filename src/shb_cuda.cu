@@ -1,6 +1,7 @@
 #include "shb_cuda.h"
 #include <cuda_runtime.h>
 #include "gpu_buffer.hpp"
+#include "volume.hpp"
 #include "gpu_assembly.hpp"
 #include <cerrno>
 #include <new>
@@ -60,6 +61,15 @@ struct dw_gpu {
 static_assert(std::is_trivially_copyable_v<dw_gpu>);
 using deconlynx::GpuBuffer;
 using deconlynx::CufftPlan;
+using deconlynx::VolumeShape;
+using deconlynx::VolumeView;
+using grid=VolumeShape; // The planner's grid is a logical real-space shape.
+
+// The reduced X axis is specific to R2C, not a property of every volume.
+static size_t frequencies(VolumeShape s)
+{
+    return VolumeShape{s.x/2+1,s.y,s.z}.volume();
+}
 
 // Roles swap each iteration, but the two allocations never change owners.
 // In shared mode real_work stays empty: work merely aliases spectrum.
@@ -215,9 +225,10 @@ static const char *work_name(bool shared){ return shared?"shared":"separate"; }
 static size_t compact_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
                                int weighted,size_t budget,bool packed=false)
 {
-    if(a<1 || b<1 || c<1 || a>INT_MAX/b/c) return SIZE_MAX;
-    size_t bytes=buffer_bytes(m*n*p,a*b*c,(a/2+1)*b*c,weighted && !packed,true);
-    if(packed) bytes+=weight_cap(a*b*c);
+    const auto padded=VolumeShape::from(a,b,c),input=VolumeShape::from(m,n,p);
+    if(!padded.fits_int() || !padded.contains(input)) return SIZE_MAX;
+    size_t bytes=buffer_bytes(input.volume(),padded.volume(),frequencies(padded),weighted && !packed,true);
+    if(packed) bytes+=weight_cap(padded.volume());
     if(bytes>budget) return bytes;
     size_t peak=0;
     const cufftType types[]={CUFFT_R2C,CUFFT_C2R};
@@ -231,13 +242,6 @@ static size_t compact_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b
     }
     return bytes+peak;
 }
-
-struct grid {
-    int x,y,z;
-    bool operator==(grid r) const { return x==r.x && y==r.y && z==r.z; }
-    size_t volume() const { return size_t(x)*y*z; }
-    size_t frequencies() const { return size_t(x/2+1)*y*z; }
-};
 
 // One workspace per serial execution stream. Never retain an old grid
 // while allocating its replacement: preflight budgets only one live pair.
@@ -313,7 +317,7 @@ public:
         auto &g=tile_->view;
         g.m=input.x; g.n=input.y; g.p=input.z;
         g.a=shape_.x; g.b=shape_.y; g.c=shape_.z;
-        g.total=int(shape_.volume()); g.freq=int(shape_.frequencies());
+        g.total=int(shape_.volume()); g.freq=int(frequencies(shape_));
         g.forward=forward(); g.inverse=inverse();
         g.packed=packed; g.row_extra=shared?2-(g.a&1):0;
         g.required=buffer_bytes(input.volume(),g.total,g.freq,false,shared)+scratch_bytes();
@@ -404,8 +408,18 @@ __device__ static float ramp(int4 r,int x)
     return 1.f;
 }
 
-template<bool weights> __global__ void blend(deconlynx::AssemblyView a,roi r,const float *src,
-                                             int pitch,int height,float offset,int count)
+// Rebuild the view after SHB swaps pointers. Both assembly and readback
+// take the low corner and retain the full FFT row and slice strides.
+static VolumeView<float> estimate_view(const dw_gpu &g,bool previous,bool crop)
+{
+    auto full=VolumeView<float>::contiguous(previous?g.prev:g.x,{g.a,g.b,g.c},g.total);
+    auto result=crop?full.subview(0,0,0,{g.m,g.n,g.p}):full;
+    if(!result) CUDA(cudaErrorInvalidValue);
+    return result;
+}
+
+template<bool weights> __global__ void blend(deconlynx::AssemblyView a,roi r,
+                                             VolumeView<const float> src,float offset,int count)
 {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=count) return;
@@ -416,7 +430,7 @@ template<bool weights> __global__ void blend(deconlynx::AssemblyView a,roi r,con
     // owns one output voxel, so overlapping tiles require no atomics.
     if(weights){ a.sum[xy]+=w; return; }
     int z=i/(r.w*r.h);
-    float value=src[u+pitch*(v+height*z)];
+    float value=src(u,v,z);
     if(offset>0){
         value-=offset;
         if(value<0) value=0;
@@ -429,7 +443,7 @@ template<bool weights> __global__ void blend(deconlynx::AssemblyView a,roi r,con
 void gpu_assembly_weights(dw_assembly *a,const int64_t *pos,const int64_t *ext)
 {
     roi r=region(pos,ext);
-    blend<true><<<blocks(r.w*r.h),threads>>>(a->accumulator.view(),r,nullptr,0,0,0,r.w*r.h);
+    blend<true><<<blocks(r.w*r.h),threads>>>(a->accumulator.view(),r,VolumeView<const float>{},0,r.w*r.h);
     CUDA(cudaGetLastError());
 }
 
@@ -438,9 +452,10 @@ void gpu_assembly_add(dw_assembly *a,const dw_gpu_plans *plans,const int64_t *po
 {
     auto g=plans->workspace.view();
     roi r=region(pos,ext);
-    int count=g->m*g->n*g->p;
-    blend<false><<<blocks(count),threads>>>(a->accumulator.view(),r,previous?g->prev:g->x,
-                                          g->a,g->b,offset,count);
+    auto src=estimate_view(*g,previous,true).as_const();
+    if(r.w!=src.shape().x || r.h!=src.shape().y) CUDA(cudaErrorInvalidValue);
+    int count=int(src.shape().volume());
+    blend<false><<<blocks(count),threads>>>(a->accumulator.view(),r,src,offset,count);
     CUDA(cudaGetLastError());
     if(profile) CUDA(cudaStreamSynchronize(0));
 }
@@ -717,7 +732,7 @@ static double time_pair(grid d,bool shared)
     size_t bytes=d.volume()*sizeof(float);
     if(trial.prepare(nullptr) &&
        bind_buffer(real_storage,real,d.volume())==cudaSuccess &&
-       bind_buffer(frequency_storage,freq,d.frequencies())==cudaSuccess &&
+       bind_buffer(frequency_storage,freq,frequencies(d))==cudaSuccess &&
        cudaMemset(real,0,bytes)==cudaSuccess){
         // Mirror the SHB update: the estimate stays packed and read-only.
         // Only the inverse results and the adjoint input can alias spectrum.
@@ -753,10 +768,10 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
                      int bq,size_t cap,double *timing,FILE *log,int *shared,bool packed)
 {
     if(timing) *timing=0;
-    if(*a<1 || *b<1 || *c<1 || *a>INT_MAX / *b / *c) return SIZE_MAX;
+    auto input=grid::from(m,n,p),base=grid::from(*a,*b,*c);
+    if(!base.fits_int() || !base.contains(input)) return SIZE_MAX;
     int device;
     CUDA(cudaGetDevice(&device));
-    grid input{int(m),int(n),int(p)},base{int(*a),int(*b),int(*c)};
     if(!*cache) *cache=new dw_fft_choices{};
     auto mode=policy();
     auto use=[&](grid d,const char *reason,size_t bytes,bool compact){
@@ -981,7 +996,8 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
         fprintf(stderr,"CUDA: PSF does not fit the FFT grid\n");
         exit(EXIT_FAILURE);
     }
-    if(a<1 || b<1 || c<1 || a>INT_MAX/b/c || (a/2+1)>INT_MAX/b/c){
+    const auto padded=VolumeShape::from(a,b,c),input=VolumeShape::from(m,n,p);
+    if(!padded.fits_int() || !padded.contains(input)){
         fprintf(stderr,"CUDA: unsupported padded volume; use smaller tiles\n");
         exit(EXIT_FAILURE);
     }
@@ -996,7 +1012,7 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     bool reuse=plans && plans->workspace.matches(device,a,b,c);
     if(!reuse){
         gpu_release_plans(slot);
-        plans=new dw_gpu_plans(device,{int(a),int(b),int(c)});
+        plans=new dw_gpu_plans(device,padded);
         if(!plans->workspace.prepare(log)){
             fprintf(stderr,"CUDA: cannot create shared cuFFT plans for %dx%dx%d\n",
                     int(a),int(b),int(c));
@@ -1009,7 +1025,6 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     // A single workspace is borrowed by serial tiles. A padded shape match
     // alone is insufficient: the support mask uses the unpadded dimensions.
     auto &ws=plans->workspace;
-    grid input{int(m),int(n),int(p)};
     bool buffers=ws.reusable(input,shared,packed,weighted) && !std::getenv("DW_DISABLE_TILE_CACHE");
     // Both a hit and a cuFFT miss have no host spectrum. Only an actual
     // hit permits reuse of the boundary weights for this tile.
@@ -1298,9 +1313,9 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
                              size_t cap,bool keep,FILE *log)
 {
     gpu_release_plans(slot);
-    if(d.x<key.m || d.y<key.n || d.z<key.p || d.x>INT_MAX/d.y/d.z)
+    if(!d.fits_int() || !d.contains(input) || d.x<key.m || d.y<key.n || d.z<key.p)
         return SIZE_MAX;
-    size_t total=d.volume(), freq=d.frequencies();
+    size_t total=d.volume(), freq=frequencies(d);
     size_t dense=freq*sizeof(cufftComplex);
     size_t base=buffer_bytes(input.volume(),total,freq,false,true)-dense;
     size_t tables=psf_cache::table_bytes(unsigned(freq))+8*((total+127)/128)+8;
@@ -1366,17 +1381,17 @@ size_t gpu_try_spectrum(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
                         int64_t a,int64_t b,int64_t c,int bq,int tune,dw_psf_key key,
                         size_t cap,double *timing,FILE *log)
 {
+    auto input=grid::from(m,n,p),base=grid::from(a,b,c);
     if(policy()==SEPARATE_WORK || weight_mode()==DENSE_WEIGHTS ||
        !key.data || key.m<1 || key.n<1 || key.p<1 ||
-       a<1 || b<1 || c<1 || a>INT_MAX/b/c) return SIZE_MAX;
-    grid input{int(m),int(n),int(p)},base{int(a),int(b),int(c)};
+       !base.fits_int() || !base.contains(input)) return SIZE_MAX;
     *timing=0;
     if(!tune) return spectrum_trial(slot,input,base,key,cap,true,log);
     // Measure each PSF rather than trusting shape-only disk records. FFT
     // depth changes low bits substantially. BQ1 must keep its axial period.
     std::vector<grid> candidates;
     auto add=[&](grid d){
-        if(d.x>INT_MAX/d.y/d.z || d.volume()>base.volume()*120/100) return;
+        if(!d.fits_int() || d.volume()>base.volume()*120/100) return;
         for(auto other:candidates) if(d==other) return;
         candidates.push_back(d);
     };
@@ -1499,26 +1514,28 @@ double gpu_step(dw_gpu *g,double alpha,float bg,int positive,int idiv,dw_profile
 
 void gpu_read(dw_gpu *g,float *dst,int previous)
 {
-    CUDA(cudaMemcpy(dst,previous ? g->prev : g->x,g->total*sizeof(float),cudaMemcpyDeviceToHost));
+    const auto src=estimate_view(*g,previous,false);
+    CUDA(cudaMemcpy(dst,src.data(),src.shape().bytes<float>(),cudaMemcpyDeviceToHost));
 }
 
 void gpu_read_cropped(dw_gpu *g,float *dst,int previous)
 {
     // fim_subregion takes the low corner, not a centered crop. If only Z
     // is padded the requested planes already form a single contiguous span.
-    float *src=previous ? g->prev : g->x;
-    const size_t width=size_t(g->m)*sizeof(float);
-    if(g->a==g->m && g->b==g->n){
-        CUDA(cudaMemcpy(dst,src,width*g->n*g->p,cudaMemcpyDeviceToHost));
+    const auto src=estimate_view(*g,previous,true);
+    const auto shape=src.shape();
+    if(src.is_contiguous()){
+        CUDA(cudaMemcpy(dst,src.data(),shape.bytes<float>(),cudaMemcpyDeviceToHost));
         return;
     }
     // Linear memory on both sides: widths and pitches are bytes. The source
     // slice stride uses the padded height even though we copy only n rows.
-    const size_t pitch=size_t(g->a)*sizeof(float);
+    const size_t width=size_t(shape.x)*sizeof(float);
+    const size_t pitch=src.row_stride()*sizeof(float);
     cudaMemcpy3DParms copy{};
-    copy.srcPtr=make_cudaPitchedPtr(src,pitch,pitch,g->b);
-    copy.dstPtr=make_cudaPitchedPtr(dst,width,width,g->n);
-    copy.extent=make_cudaExtent(width,g->n,g->p);
+    copy.srcPtr=make_cudaPitchedPtr(src.data(),pitch,pitch,src.slice_stride()/src.row_stride());
+    copy.dstPtr=make_cudaPitchedPtr(dst,width,width,shape.y);
+    copy.extent=make_cudaExtent(width,shape.y,shape.z);
     copy.kind=cudaMemcpyDeviceToHost;
     CUDA(cudaMemcpy3D(&copy));
 }
