@@ -50,7 +50,16 @@ Declare scratch before both plans so it is destroyed last. Concurrent FFTs
 would need independent workspaces. Only the small GPU probe asks cuFFT to
 allocate its own workspace.
 
-Run the independent ownership test from the repository root on a CUDA GPU:
+[`GpuWorkspace`](src/shb_cuda.cu) owns the forward/inverse pair, shared
+scratch and at most one tile. It binds both plans before committing a new
+allocation, so a failed optimizer trial releases the partial pair. A GPU or
+FFT shape change replaces the workspace. A tile shape or storage-mode change
+only requires replacing the tile when the plan pair remains compatible.
+Compressed PSF trials defer the image and first estimate until both measured
+caches fit. Timing trials use the same scratch and alias rules, without
+allocating a reconstruction tile.
+
+Run the independent ownership tests from the repository root on a CUDA GPU:
 
 ```bash
 nvcc -std=c++17 -arch=native util/check_gpu_buffer.cu -o /tmp/check_gpu_buffer
@@ -387,8 +396,10 @@ is freed at run cleanup, not retained across images or processes.
 
 The log reports Tile buffers: allocated/reused and weight cache: miss/hit/off.
 Set DW_DISABLE_WEIGHT_CACHE=1 to recompute weights while reusing buffers.
-Set DW_DISABLE_TILE_CACHE=1 to replace the workspace and rebuild weights on
-each tile while keeping plan and PSF caching. Unset both for normal operation.
+Set DW_DISABLE_TILE_CACHE=1 to replace tile buffers and rebuild weights on
+each tile while keeping compatible plans, scratch and PSF caching. Unset
+both for normal operation. The regression suite compares the allocation and
+plan-reuse logs with this switch on and off for BQ 0 and 2.
 
 ## Automatic VRAM selection
 

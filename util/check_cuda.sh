@@ -251,6 +251,20 @@ for q in 0 2; do
     DW_DISABLE_TILE_CACHE=1 "$gpu" --out "new$q.tif" "${args[@]}"
     test "$(grep -c 'Tile buffers: reused' "reuse$q.tif.log.txt")" -eq 2
     test "$(grep -c 'Tile buffers: allocated' "new$q.tif.log.txt")" -eq 4
+    # Replacing a tile must not replace a compatible FFT pair or its scratch.
+    # Compare the event sequence as well as checking each allocation size.
+    for run in reuse new; do
+        awk '/^Shared cuFFT workspace:/ {
+                 fw=$7+0; inv=$9+0
+                 if ($4+0 != (fw>inv ? fw : inv)) bad=1
+                 scratch++; print
+             }
+             /^cuFFT plans: created/ { created++; print }
+             /^cuFFT plans: reused/ { reused++; print }
+             END { if (bad || !scratch || scratch!=created || reused<2 ||
+                       created+reused!=4) exit 1 }' "$run$q.tif.log.txt" > "$run.events"
+    done
+    cmp reuse.events new.events
     ./check "reuse$q.tif" "new$q.tif"
 done
 test "$(grep -c 'weight cache: off' reuse0.tif.log.txt)" -eq 4

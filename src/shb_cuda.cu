@@ -229,32 +229,131 @@ static size_t compact_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b
     return bytes+peak;
 }
 
-// Execution is serialized on one default stream. Concurrent transforms
-// would need separate work areas. The caller owns even partially built
-// handles so an unsuccessful optimizer trial can clean up and continue.
-static bool plan_pair(CufftPlan &f,CufftPlan &r,GpuBuffer<unsigned char> &area,
-                      int z,int y,int x,FILE *log)
-{
-    size_t fw=0,inv=0;
-    if(f.make3d(z,y,x,CUFFT_R2C,&fw)!=CUFFT_SUCCESS ||
-       r.make3d(z,y,x,CUFFT_C2R,&inv)!=CUFFT_SUCCESS) return false;
-    const size_t need=fw>inv?fw:inv;
-    if(need && (area.allocate(need)!=cudaSuccess ||
-                f.set_work_area(area.data())!=CUFFT_SUCCESS ||
-                r.set_work_area(area.data())!=CUFFT_SUCCESS)) return false;
-    if(log) fprintf(log,"Shared cuFFT workspace: %zu bytes (forward %zu, inverse %zu)\n",
-                    need,fw,inv);
-    return true;
-}
+struct grid {
+    int x,y,z;
+    bool operator==(grid r) const { return x==r.x && y==r.y && z==r.z; }
+    size_t volume() const { return size_t(x)*y*z; }
+    size_t frequencies() const { return size_t(x/2+1)*y*z; }
+};
+
+// One workspace per serial execution stream. Never retain an old grid
+// while allocating its replacement: preflight budgets only one live pair.
+class GpuWorkspace final {
+    int device_;
+    grid shape_;
+    // Reverse destruction order: tile views, both plans, then scratch.
+    GpuBuffer<unsigned char> scratch_;
+    CufftPlan forward_,inverse_;
+    std::unique_ptr<GpuTile> tile_;
+
+public:
+    GpuWorkspace(int device,grid shape):device_(device),shape_(shape) {}
+    GpuWorkspace(const GpuWorkspace &)=delete;
+    GpuWorkspace &operator=(const GpuWorkspace &)=delete;
+
+    int device() const { return device_; }
+    size_t scratch_bytes() const { return scratch_.bytes(); }
+    cufftHandle forward() const { return forward_.get(); }
+    cufftHandle inverse() const { return inverse_.get(); }
+    GpuTile *tile() { return tile_.get(); }
+    const dw_gpu *view() const { return tile_?&tile_->view:nullptr; }
+    bool matches(int device,int64_t a,int64_t b,int64_t c) const
+    {
+        return device_==device && shape_.x==a && shape_.y==b && shape_.z==c;
+    }
+    bool same_input(int64_t m,int64_t n,int64_t p) const
+    {
+        auto g=view();
+        return g && g->m==m && g->n==n && g->p==p;
+    }
+    // A padded FFT match alone does not establish support-mask compatibility.
+    bool reusable(grid input,bool shared,bool packed,bool weighted) const
+    {
+        return same_input(input.x,input.y,input.z) && bool(view()->row_extra)==shared &&
+               view()->packed==packed && bool(view()->weight)==weighted;
+    }
+
+    // Build transactionally. A failed trial cannot expose a half-bound pair.
+    bool prepare(FILE *log)
+    {
+        if(forward_) return true;
+        GpuBuffer<unsigned char> area;
+        CufftPlan f,r;
+        size_t fw=0,inv=0;
+        auto d=shape_;
+        if(f.make3d(d.z,d.y,d.x,CUFFT_R2C,&fw)!=CUFFT_SUCCESS ||
+           r.make3d(d.z,d.y,d.x,CUFFT_C2R,&inv)!=CUFFT_SUCCESS) return false;
+        const size_t need=fw>inv?fw:inv;
+        if(need && (area.allocate(need)!=cudaSuccess ||
+                    f.set_work_area(area.data())!=CUFFT_SUCCESS ||
+                    r.set_work_area(area.data())!=CUFFT_SUCCESS)) return false;
+        scratch_=std::move(area);
+        forward_=std::move(f);
+        inverse_=std::move(r);
+        if(log) fprintf(log,"Shared cuFFT workspace: %zu bytes (forward %zu, inverse %zu)\n",
+                        need,fw,inv);
+        return true;
+    }
+    void release()
+    {
+        tile_.reset();
+        FFT(forward_.reset());
+        FFT(inverse_.reset());
+        CUDA(scratch_.reset());
+    }
+
+    // Compressed trials stage the same tile in two steps: do not reserve
+    // the image or first estimate until the measured caches actually fit.
+    GpuTile &begin_tile(grid input,bool shared,bool packed)
+    {
+        tile_=std::make_unique<GpuTile>();
+        auto &g=tile_->view;
+        g.m=input.x; g.n=input.y; g.p=input.z;
+        g.a=shape_.x; g.b=shape_.y; g.c=shape_.z;
+        g.total=int(shape_.volume()); g.freq=int(shape_.frequencies());
+        g.forward=forward(); g.inverse=inverse();
+        g.packed=packed; g.row_extra=shared?2-(g.a&1):0;
+        g.required=buffer_bytes(input.volume(),g.total,g.freq,false,shared)+scratch_bytes();
+        return *tile_;
+    }
+    static float *work_pointer(bool shared,cufftComplex *spectrum,float *separate)
+    {
+        return shared?reinterpret_cast<float *>(spectrum):separate;
+    }
+    cudaError_t allocate_transform()
+    {
+        auto &t=*tile_;
+        auto &g=t.view;
+        auto status=bind_buffer(t.spectrum,g.spectrum,g.freq);
+        if(status!=cudaSuccess) return status;
+        if(!g.row_extra){
+            status=t.real_work.allocate(g.total);
+            if(status!=cudaSuccess) return status;
+        }
+        // The estimates never alias spectrum, only disposable real work can.
+        g.work=work_pointer(g.row_extra!=0,g.spectrum,t.real_work.data());
+        return bind_buffer(t.error,g.error,1);
+    }
+    void allocate_tile(grid input,bool shared,bool packed,bool weighted)
+    {
+        auto &t=begin_tile(input,shared,packed);
+        auto &g=t.view;
+        CUDA(bind_buffer(t.image,g.image,input.volume()));
+        CUDA(bind_buffer(t.estimate_a,g.x,g.total));
+        CUDA(bind_buffer(t.estimate_b,g.prev,g.total));
+        if(weighted && !packed){
+            CUDA(bind_buffer(t.weights,g.weight,g.total));
+            g.weight_bytes=t.weights.bytes();
+        }
+        CUDA(allocate_transform());
+    }
+};
 
 struct dw_gpu_plans {
-    int device,a,b,c;
-    // Reverse destruction order: tile view, plans, then borrowed scratch.
-    GpuBuffer<unsigned char> scratch;
-    CufftPlan forward,inverse;
+    dw_gpu_plans(int device,grid shape):workspace(device,shape) {}
+    GpuWorkspace workspace;
     GpuBuffer<cufftComplex> psf;
-    dw_psf_key key;
-    std::unique_ptr<GpuTile> tile;
+    dw_psf_key key{};
 };
 
 // Assembly lives across plan changes. One extra XY plane suffices because
@@ -337,7 +436,7 @@ void gpu_assembly_weights(dw_assembly *a,const int64_t *pos,const int64_t *ext)
 void gpu_assembly_add(dw_assembly *a,const dw_gpu_plans *plans,const int64_t *pos,
                       const int64_t *ext,float offset,int previous,int profile)
 {
-    auto g=&plans->tile->view;
+    auto g=plans->workspace.view();
     roi r=region(pos,ext);
     int count=g->m*g->n*g->p;
     blend<false><<<blocks(count),threads>>>(*a,r,previous?g->prev:g->x,
@@ -368,17 +467,16 @@ void gpu_assembly_finish(dw_assembly *a,const char *path)
 
 int gpu_has_spectrum(const dw_gpu_plans *plans)
 {
-    return plans && plans->tile && plans->tile->view.compressed.words;
+    return plans && plans->workspace.view() && plans->workspace.view()->compressed.words;
 }
 int gpu_psf_hit(const dw_gpu_plans *plans,int64_t a,int64_t b,int64_t c,dw_psf_key k)
 {
-    if(!plans || (!plans->psf && !gpu_has_spectrum(plans)) ||
-       plans->a!=a || plans->b!=b || plans->c!=c)
+    if(!plans || (!plans->psf && !gpu_has_spectrum(plans)))
         return 0;
     int device;
     CUDA(cudaGetDevice(&device));
     auto old=plans->key;
-    return device==plans->device && old.m==k.m && old.n==k.n && old.p==k.p &&
+    return plans->workspace.matches(device,a,b,c) && old.m==k.m && old.n==k.n && old.p==k.p &&
            std::memcmp(old.data,k.data,sizeof(float)*k.m*k.n*k.p)==0;
 }
 
@@ -388,15 +486,11 @@ void gpu_release_plans(dw_gpu_plans **slot)
     if(!p) return;
     int device;
     CUDA(cudaGetDevice(&device));
-    if(device!=p->device) CUDA(cudaSetDevice(p->device));
-    p->tile.reset();
-    // Report errors on explicit teardown; destructors cover early returns.
-    FFT(p->forward.reset());
-    FFT(p->inverse.reset());
-    CUDA(p->scratch.reset());
+    bool restore=device!=p->workspace.device();
+    if(restore) CUDA(cudaSetDevice(p->workspace.device()));
+    p->workspace.release();
     delete[] p->key.data;
     // Destroy device owners before restoring the caller's current GPU.
-    bool restore=device!=p->device;
     delete p;
     if(restore) CUDA(cudaSetDevice(device));
     *slot=nullptr;
@@ -410,9 +504,11 @@ size_t gpu_fixed_grid(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
     auto mode=policy();
     if(slot){
         auto old=*slot;
-        if(old && old->tile){
-            auto g=&old->tile->view;
-            if(g->a==a && g->b==b && g->c==c && g->m==m && g->n==n && g->p==p &&
+        if(old && old->workspace.same_input(m,n,p)){
+            int device;
+            CUDA(cudaGetDevice(&device));
+            auto g=old->workspace.view();
+            if(old->workspace.matches(device,a,b,c) &&
                bool(g->weight)==bool(weighted) &&
                (mode==AUTO_WORK || bool(g->row_extra)==(mode==SHARED_WORK))){
                 *shared=(g->row_extra!=0) | (g->packed?packed_bit:0);
@@ -438,11 +534,6 @@ size_t gpu_fixed_grid(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
 
 // Keep timing decisions across images in one invocation, but never hold a
 // second tile workspace. The input shape matters for the VRAM estimate.
-struct grid {
-    int x,y,z;
-    bool operator==(grid r) const { return x==r.x && y==r.y && z==r.z; }
-    size_t volume() const { return size_t(x)*y*z; }
-};
 struct dw_fft_choices {
     // Keep both competing layouts resident as metadata, never as GPU buffers.
     struct entry { int device,bq; grid input,base,pick; size_t bytes; double ms;
@@ -586,20 +677,21 @@ static double time_pair(grid d,bool shared)
 {
     GpuBuffer<float> real_storage;
     GpuBuffer<cufftComplex> frequency_storage;
-    GpuBuffer<unsigned char> area;
-    CufftPlan forward,inverse;
+    int device;
+    if(cudaGetDevice(&device)!=cudaSuccess) return 0;
+    GpuWorkspace trial(device,d);
     float *real=nullptr;
     cufftComplex *freq=nullptr;
     double ms=0;
     size_t bytes=d.volume()*sizeof(float);
-    if(plan_pair(forward,inverse,area,d.z,d.y,d.x,nullptr) &&
+    if(trial.prepare(nullptr) &&
        bind_buffer(real_storage,real,d.volume())==cudaSuccess &&
-       bind_buffer(frequency_storage,freq,size_t(d.x/2+1)*d.y*d.z)==cudaSuccess &&
+       bind_buffer(frequency_storage,freq,d.frequencies())==cudaSuccess &&
        cudaMemset(real,0,bytes)==cudaSuccess){
         // Mirror the SHB update: the estimate stays packed and read-only.
         // Only the inverse results and the adjoint input can alias spectrum.
-        float *work=shared?reinterpret_cast<float *>(freq):real;
-        const auto f=forward.get(),r=inverse.get();
+        float *work=GpuWorkspace::work_pointer(shared,freq,real);
+        const auto f=trial.forward(),r=trial.inverse();
         auto step=[&](){
             return cufftExecR2C(f,real,freq)==CUFFT_SUCCESS &&
                    cufftExecC2R(r,freq,work)==CUFFT_SUCCESS &&
@@ -651,9 +743,8 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
             return e.bytes;
         }
         auto old=*slot;
-        if(!timing && old && old->device==device && old->tile &&
-           old->tile->view.packed==packed && bool(old->tile->view.row_extra)==e.shared && grid{old->a,old->b,old->c}==e.pick &&
-           grid{old->tile->view.m,old->tile->view.n,old->tile->view.p}==input){
+        if(!timing && old && old->workspace.matches(device,e.pick.x,e.pick.y,e.pick.z) &&
+           old->workspace.reusable(input,e.shared,packed,true)){
             use(e.pick,"cache hit",e.bytes,e.shared);
             return e.bytes;
         }
@@ -753,8 +844,11 @@ size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
 {
     // This is a live, single-image plan, not a shape-only FFT cache hit.
     if(!timing && slot && gpu_has_spectrum(*slot)){
-        auto g=&(*slot)->tile->view;
-        if(g->m==m && g->n==n && g->p==p && g->required+g->weight_bytes<=cap){
+        auto &ws=(*slot)->workspace;
+        auto g=ws.view();
+        int device;
+        CUDA(cudaGetDevice(&device));
+        if(ws.device()==device && ws.same_input(m,n,p) && g->required+g->weight_bytes<=cap){
             *a=g->a; *b=g->b; *c=g->c;
             if(shared) *shared=packed_bit|shared_bit;
             fprintf(log,"CUDA FFT resident spectrum: %dx%dx%d\n",g->a,g->b,g->c);
@@ -868,12 +962,11 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     // Deconwolf stores X contiguously. cuFFT reduces the last dimension.
     // Retain one pair: the VRAM planner budgets one shared work area.
     auto plans=*slot;
-    bool reuse=plans && plans->device==device && plans->a==a && plans->b==b && plans->c==c;
+    bool reuse=plans && plans->workspace.matches(device,a,b,c);
     if(!reuse){
         gpu_release_plans(slot);
-        plans=new dw_gpu_plans{};
-        plans->device=device; plans->a=int(a); plans->b=int(b); plans->c=int(c);
-        if(!plan_pair(plans->forward,plans->inverse,plans->scratch,c,b,a,log)){
+        plans=new dw_gpu_plans(device,{int(a),int(b),int(c)});
+        if(!plans->workspace.prepare(log)){
             fprintf(stderr,"CUDA: cannot create shared cuFFT plans for %dx%dx%d\n",
                     int(a),int(b),int(c));
             delete plans;
@@ -884,9 +977,9 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     gpu_profile_mark(profile,"plans_release_create");
     // A single workspace is borrowed by serial tiles. A padded shape match
     // alone is insufficient: the support mask uses the unpadded dimensions.
-    auto g=plans->tile?&plans->tile->view:nullptr;
-    bool buffers=g && g->m==m && g->n==n && g->p==p && bool(g->row_extra)==bool(shared) &&
-                 g->packed==packed && bool(g->weight)==bool(weighted) && !std::getenv("DW_DISABLE_TILE_CACHE");
+    auto &ws=plans->workspace;
+    grid input{int(m),int(n),int(p)};
+    bool buffers=ws.reusable(input,shared,packed,weighted) && !std::getenv("DW_DISABLE_TILE_CACHE");
     // Both a hit and a cuFFT miss have no host spectrum. Only an actual
     // hit permits reuse of the boundary weights for this tile.
     bool weights=weighted && buffers && psf_hit && !std::getenv("DW_DISABLE_WEIGHT_CACHE");
@@ -894,32 +987,8 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
         fprintf(stderr,"CUDA: prepared spectrum does not match the execution PSF or layout\n");
         exit(EXIT_FAILURE);
     }
-    if(!buffers){
-        plans->tile=std::make_unique<GpuTile>();
-        auto &tile=*plans->tile;
-        g=&tile.view;
-        g->m=m; g->n=n; g->p=p; g->a=a; g->b=b; g->c=c;
-        g->total=a*b*c; g->freq=(a/2+1)*b*c;
-        g->forward=plans->forward.get();
-        g->inverse=plans->inverse.get();
-        CUDA(bind_buffer(tile.image,g->image,m*n*p));
-        CUDA(bind_buffer(tile.estimate_a,g->x,g->total));
-        CUDA(bind_buffer(tile.estimate_b,g->prev,g->total));
-        g->packed=packed;
-        if(weighted && !packed){
-            CUDA(bind_buffer(tile.weights,g->weight,g->total));
-            g->weight_bytes=tile.weights.bytes();
-        }
-        CUDA(bind_buffer(tile.spectrum,g->spectrum,g->freq));
-        // The forward estimate must survive for the update. Only the
-        // disposable inverse result and adjoint input can share spectrum.
-        if(shared){
-            g->row_extra=2-(g->a&1);
-            g->work=reinterpret_cast<float *>(g->spectrum);
-        } else CUDA(bind_buffer(tile.real_work,g->work,g->total));
-        g->required=buffer_bytes(m*n*p,g->total,g->freq,false,shared)+plans->scratch.bytes();
-        CUDA(bind_buffer(tile.error,g->error,1));
-    }
+    if(!buffers) ws.allocate_tile(input,shared,packed,weighted);
+    auto g=&ws.tile()->view;
     if(log) fprintf(log,"cuFFT plans: %s %dx%dx%d; boundary weights: %s\n",
                     reuse ? "reused" : "created",g->a,g->b,g->c,weighted ? "CUDA" : "off");
     if(log) fprintf(log,"CUDA work buffer: %s; saved %zu bytes\n",
@@ -968,7 +1037,7 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
                 g->spectrum_bytes,sizeof(cufftComplex)*size_t(g->freq));
     if(profile) CUDA(cudaStreamSynchronize(0));
     gpu_profile_mark(profile,"psf");
-    if(weighted && !weights) prepare_weights(*plans->tile);
+    if(weighted && !weights) prepare_weights(*ws.tile());
     if(log && weighted) fprintf(log,"CUDA weights: %s %zu bytes\n",
         g->host_weights?"streamed":packed?"packed":"dense",g->weight_bytes);
     if(profile){
@@ -977,7 +1046,7 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
         // Snapshot after setup, not a peak or an exclusive process reading.
         size_t avail,total;
         CUDA(cudaMemGetInfo(&avail,&total));
-        size_t bytes=g->required+g->weight_bytes-plans->scratch.bytes();
+        size_t bytes=g->required+g->weight_bytes-ws.scratch_bytes();
         fprintf(log,"PROFILE memory buffers_bytes %zu free_bytes %zu total_bytes %zu\n",
                 bytes,avail,total);
         profile->start=std::chrono::steady_clock::now();
@@ -1200,42 +1269,36 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
     gpu_release_plans(slot);
     if(d.x<key.m || d.y<key.n || d.z<key.p || d.x>INT_MAX/d.y/d.z)
         return SIZE_MAX;
-    size_t total=d.volume(), freq=size_t(d.x/2+1)*d.y*d.z;
+    size_t total=d.volume(), freq=d.frequencies();
     size_t dense=freq*sizeof(cufftComplex);
     size_t base=buffer_bytes(input.volume(),total,freq,false,true)-dense;
     size_t tables=psf_cache::table_bytes(unsigned(freq))+8*((total+127)/128)+8;
     size_t live=dw_cuda_budget(gpu_free_bytes());
     if(live<cap) cap=live;
     if(base+tables>cap) return SIZE_MAX;
-    auto plans=*slot=new dw_gpu_plans{};
-    CUDA(cudaGetDevice(&plans->device));
-    plans->a=d.x; plans->b=d.y; plans->c=d.z;
+    int device;
+    CUDA(cudaGetDevice(&device));
+    auto plans=*slot=new dw_gpu_plans(device,d);
+    auto &ws=plans->workspace;
     auto reject=[&](){
         (void)cudaGetLastError();
         gpu_release_plans(slot);
         return SIZE_MAX;
     };
-    // Query scratch before plan_pair allocates it, even on awkward grids.
+    // Reject over-budget grids before the workspace allocates scratch.
     size_t need=compact_required(input.x,input.y,input.z,d.x,d.y,d.z,0,SIZE_MAX);
     if(need==SIZE_MAX || need-dense+tables>cap) return reject();
-    if(!plan_pair(plans->forward,plans->inverse,plans->scratch,d.z,d.y,d.x,
-                  keep?log:nullptr)) return reject();
-    base+=plans->scratch.bytes();
+    if(!ws.prepare(keep?log:nullptr)) return reject();
+    base+=ws.scratch_bytes();
     if(base+tables>cap) return reject();
-    plans->tile=std::make_unique<GpuTile>();
-    auto &tile=*plans->tile;
+    auto &tile=ws.begin_tile(input,true,true);
     auto g=&tile.view;
-    g->a=d.x; g->b=d.y; g->c=d.z;
-    g->m=input.x; g->n=input.y; g->p=input.z;
-    g->total=int(total); g->freq=int(freq);
-    g->packed=true; g->row_extra=2-(d.x&1);
-    g->forward=plans->forward.get(); g->inverse=plans->inverse.get();
     if(bind_buffer(tile.estimate_b,g->prev,total)!=cudaSuccess ||
-       bind_buffer(tile.spectrum,g->spectrum,freq)!=cudaSuccess ||
-       bind_buffer(tile.error,g->error,1)!=cudaSuccess) return reject();
-    g->work=g->prev;
+       ws.allocate_transform()!=cudaSuccess) return reject();
+    // PSF padding needs separate real storage only until the transform ends.
+    auto work=std::exchange(g->work,g->prev);
     transform_psf(*g,key,g->spectrum);
-    g->work=reinterpret_cast<float *>(g->spectrum);
+    g->work=work;
     // Limit the actual encoded bytes, not a presumed compression ratio.
     // Never keep an expanded spectrum in preference to the dense path.
     size_t room=cap-base;
