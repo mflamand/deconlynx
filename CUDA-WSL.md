@@ -40,8 +40,15 @@ The host tile owns the image, both estimates, optional separate real work,
 FFT spectrum, error scalar and boundary-weight storage. Kernels receive a
 non-owning view: swapping estimates or aliasing real and complex work does
 not transfer ownership. Dense PSF storage belongs to the plan. Temporary
-FFT sizing buffers are local to each trial. cuFFT handles and their shared
-scratch area still use the existing plan lifecycle.
+FFT sizing buffers are local to each trial.
+
+[`CufftPlan`](src/cufft_plan.hpp) owns one cuFFT handle. A failed `make3d`
+leaves an empty owner reusable. Tiles borrow handles via `get()`; they must
+not destroy them. The forward and inverse plans execute serially and borrow
+one `GpuBuffer<unsigned char>` sized to the larger workspace requirement.
+Declare scratch before both plans so it is destroyed last. Concurrent FFTs
+would need independent workspaces. Only the small GPU probe asks cuFFT to
+allocate its own workspace.
 
 Run the independent ownership test from the repository root on a CUDA GPU:
 
@@ -49,9 +56,15 @@ Run the independent ownership test from the repository root on a CUDA GPU:
 nvcc -std=c++17 -arch=native util/check_gpu_buffer.cu -o /tmp/check_gpu_buffer
 /tmp/check_gpu_buffer
 compute-sanitizer --tool memcheck --leak-check full /tmp/check_gpu_buffer
+nvcc -std=c++17 -arch=native util/check_cufft_plan.cu -lcufft -o /tmp/check_cufft_plan
+/tmp/check_cufft_plan
+compute-sanitizer --tool memcheck --leak-check full /tmp/check_cufft_plan
 ```
 
-The test resets its own CUDA context on exit. Run `util/check_cuda.sh`
+The buffer test resets its CUDA context. The plan test uses normal process
+exit: on WSL with CUDA 13.1, forcing a device reset before exit reported a
+6,967,984-byte allocation even in a direct cuFFT create/plan/destroy control.
+The same control exited cleanly without a forced reset. Run `util/check_cuda.sh`
 separately for reconstruction, tile reuse and storage-mode comparisons.
 
 ## Profiling CUDA runs
