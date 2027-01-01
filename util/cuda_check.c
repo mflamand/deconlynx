@@ -49,6 +49,9 @@ int main(int argc,char **argv)
         generate("constant.tif",65,52,13,-2);
         generate("psf.tif",11,9,7,1);
         generate("tied.tif",11,9,7,2);
+        // Long interior rows compress even when tiny edge-heavy tiles do
+        // not. The non-aligned width also exercises the last partial group.
+        generate("wide.tif",2049,21,13,0);
         return 0;
     }
     CHECK(argc==3);

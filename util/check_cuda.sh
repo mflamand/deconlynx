@@ -5,7 +5,7 @@ unset DW_DISABLE_CUDA DW_DISABLE_OPENCL DW_DISABLE_CUDA_PSF DW_DISABLE_CUDA_INIT
 unset DW_DISABLE_CUDA_CROP
 unset DW_DISABLE_CUDA_ASSEMBLY
 unset DW_DISABLE_CUDA_GLOBAL_BG DW_CUDA_GLOBAL_INIT
-unset DW_CUDA_WORK_BUFFER
+unset DW_CUDA_WORK_BUFFER DW_CUDA_WEIGHTS
 gpu=$(realpath "$1")
 cpu=$(realpath "${2:-$1}")
 tmp=$(mktemp -d)
@@ -15,6 +15,17 @@ cd "$tmp"
 # Keep the cold-cache assertions independent of the user's previous runs.
 export DW_CUDA_FFT_CACHE="$tmp/fft-cache"
 ./check
+# Force a real packed stream, not just the bounded host fallback. Use
+# the same grid on both sides so byte comparison includes all voxels.
+for storage in separate shared; do
+    for weights in dense packed; do
+        file="wide-$storage-$weights.tif"
+        DW_CUDA_WORK_BUFFER=$storage DW_CUDA_WEIGHTS=$weights "$gpu" --method shbcuda \
+            --cuda-latest --iter 3 --float --threads 2 --verbose 0 --bq 2 --out "$file" wide.tif psf.tif
+        grep -q "^CUDA weights: $weights " "$file.log.txt"
+    done
+    cmp "wide-$storage-dense.tif" "wide-$storage-packed.tif"
+done
 for q in 0 1 2; do
     args=(--iter 12 --float --threads 2 --verbose 0 --bq "$q" image.tif psf.tif)
     "$cpu" --method shb --out "cpu$q.tif" "${args[@]}"
@@ -210,6 +221,18 @@ for q in 0 2; do
     test "$(grep -c '^CUDA work buffer: shared;' "alias$q.tif.log.txt")" -eq 4
     test "$(grep -c '^Tile buffers: reused' "alias$q.tif.log.txt")" -eq 2
     ./check "reuse$q.tif" "alias$q.tif"
+    # Partial blocks, in-place row strides and a reused tile must preserve
+    # every FP32 result. BQ 0 never allocates weights, even if forced.
+    DW_CUDA_WEIGHTS=packed DW_CUDA_WORK_BUFFER=shared "$gpu" --out "packed$q.tif" "${args[@]}"
+    ./check "alias$q.tif" "packed$q.tif" | grep -Fx 'relative L2: 0'
+    if [ "$q" = 0 ]; then
+        if grep -q '^CUDA weights:' packed0.tif.log.txt; then exit 1; fi
+    else
+        test "$(grep -Ec '^CUDA weights: (packed|streamed) ' packed2.tif.log.txt)" -eq 4
+        test "$(grep -c 'weight cache: hit' packed2.tif.log.txt)" -eq 2
+        DW_CUDA_WEIGHTS=packed DW_CUDA_WORK_BUFFER=shared DW_DISABLE_WEIGHT_CACHE=1 "$gpu" --out repack.tif "${args[@]}"
+        ./check packed2.tif repack.tif | grep -Fx 'relative L2: 0'
+    fi
     DW_DISABLE_CUDA_ASSEMBLY=1 "$gpu" --out "disk$q.tif" "${args[@]}"
     ./check "reuse$q.tif" "disk$q.tif" | grep -Fx 'relative L2: 0'
     DW_DISABLE_TILE_CACHE=1 "$gpu" --out "new$q.tif" "${args[@]}"

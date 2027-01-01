@@ -290,6 +290,24 @@ explicit tile size, BQ, background and iteration convention in both runs.
 
 ## GPU workspace and boundary weights
 
+For BQ 1 and 2, `DW_CUDA_WEIGHTS=auto` tries dense FP32 grids first,
+then lossless weights before increasing the tile count. Set it to
+`dense` or `packed` to restrict the planner for comparisons. BQ 0
+has no weights. Packed FFT timings have a separate disk cache key.
+
+CUDA computes the same FP32 weights in the inverse FFT work area. Each
+128-value group stores its minimum bit pattern, a word offset and exact
+integer differences. The update kernel decodes those bits without FP16
+conversion. The planner reserves 144 bytes per group plus eight bytes
+per volume, including metadata and the final read guard. If the measured
+stream exceeds this cap, the program keeps FP32 weights in host RAM and
+uploads them in chunks on each update. This can be slower and requires
+four host bytes per FFT voxel, but stays within the device weight budget.
+
+`CUDA weights:` reports dense, packed or streamed and actual device bytes.
+Compare results on identical FFT grids: the extra available memory may let
+the optimizer select a different grid or eliminate tiling.
+
 Each run keeps one tile workspace. Consecutive tiles reuse device allocations
 when the device, padded dimensions, original tile dimensions, work buffer
 mode and weight mode match. The current image is uploaded and both estimates
