@@ -2262,6 +2262,9 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
         exit(EXIT_FAILURE);
     }
     char * raw_target = dw_tempfile(tempdir);
+    /* Both filenames own their paths. Only the default directory was
+       allocated here; a configured tempFolder still belongs to dw_opts. */
+    if(s->tempFolder == NULL) free(tempdir);
     if(raw_target == NULL)
     {
         fprintf(stderr,
