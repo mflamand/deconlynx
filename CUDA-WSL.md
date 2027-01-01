@@ -59,6 +59,14 @@ Compressed PSF trials defer the image and first estimate until both measured
 caches fit. Timing trials use the same scratch and alias rules, without
 allocating a reconstruction tile.
 
+[`GpuAssembly`](src/gpu_assembly.hpp) is independent of the FFT workspace.
+One zeroed allocation holds the output followed by an XY normalization plane.
+Kernels borrow only the pointers and strides. The accumulator survives tile
+and grid changes. Finishing consumes the C handle and writes only the volume
+in blocks of at most 16 MiB. Discarding an unfinished handle clears its slot
+without writing partial output. An insufficient budget selects disk assembly
+before the first tile is processed.
+
 Run the independent ownership tests from the repository root on a CUDA GPU:
 
 ```bash
@@ -68,6 +76,9 @@ compute-sanitizer --tool memcheck --leak-check full /tmp/check_gpu_buffer
 nvcc -std=c++17 -arch=native util/check_cufft_plan.cu -lcufft -o /tmp/check_cufft_plan
 /tmp/check_cufft_plan
 compute-sanitizer --tool memcheck --leak-check full /tmp/check_cufft_plan
+# Replace build-cuda with the CMake CUDA build directory for this GPU.
+nvcc -std=c++17 -arch=native util/check_gpu_assembly.cu build-cuda/libdw_cuda.a -lcufft -ldl -o /tmp/check_gpu_assembly
+compute-sanitizer --tool memcheck --leak-check full /tmp/check_gpu_assembly
 ```
 
 The buffer test resets its CUDA context. The plan test uses normal process

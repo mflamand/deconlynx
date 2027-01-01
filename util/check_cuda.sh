@@ -159,9 +159,12 @@ test "$(grep -c 'boundary weights: CUDA' tiled_gpu.tif.log.txt)" -eq 4
 test "$(grep -c 'PSF cache: hit' tiled_gpu.tif.log.txt)" -eq 2
 test "$(grep -c '^SHB initialization: CUDA flat' tiled_gpu.tif.log.txt)" -eq 4
 grep -q '^CUDA tile assembly: resident' tiled_gpu.tif.log.txt
+# One image accumulator survives the multiple FFT grids checked above.
+test "$(grep -c '^CUDA assembly allocation:' tiled_gpu.tif.log.txt)" -eq 1
 test "$(grep -c '^CUDA final readback: resident tile' tiled_gpu.tif.log.txt)" -eq 4
 DW_DISABLE_CUDA_ASSEMBLY=1 "$gpu" --method shbcuda --out disk.tif "${args[@]}"
 grep -q '^CUDA tile assembly: disk' disk.tif.log.txt
+if grep -q '^CUDA assembly allocation:' disk.tif.log.txt; then exit 1; fi
 test "$(grep -c '^CUDA final readback: cropped ' disk.tif.log.txt)" -eq 4
 ./check disk.tif tiled_gpu.tif | grep -Fx 'relative L2: 0'
 DW_DISABLE_CUDA_CROP=1 "$gpu" --method shbcuda --out tiled_padded.tif "${args[@]}"

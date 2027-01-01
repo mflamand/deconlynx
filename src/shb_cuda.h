@@ -22,7 +22,9 @@ dw_assembly *gpu_assembly_new(int64_t,int64_t,int64_t,size_t,FILE *);
 void gpu_assembly_weights(dw_assembly *,const int64_t *,const int64_t *);
 void gpu_assembly_add(dw_assembly *,const dw_gpu_plans *,const int64_t *,const int64_t *,
                       float offset,int previous,int profile);
+/* Finish consumes the handle. Discard clears an unfinished slot without output. */
 void gpu_assembly_finish(dw_assembly *,const char *);
+void gpu_assembly_discard(dw_assembly **);
 typedef struct dw_fft_choices dw_fft_choices;
 void gpu_free_choices(dw_fft_choices **);
 void gpu_fft_image(dw_fft_choices **,int64_t,int64_t,int64_t,int);

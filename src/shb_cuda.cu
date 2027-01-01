@@ -1,6 +1,9 @@
 #include "shb_cuda.h"
 #include <cuda_runtime.h>
 #include "gpu_buffer.hpp"
+#include "gpu_assembly.hpp"
+#include <cerrno>
+#include <new>
 #include "cufft_plan.hpp"
 #include "psf_spectrum.cuh"
 #include <cufft.h>
@@ -356,32 +359,29 @@ struct dw_gpu_plans {
     dw_psf_key key{};
 };
 
-// Assembly lives across plan changes. One extra XY plane suffices because
-// tiling_create splits X and Y only; every tile spans the entire Z stack.
+// Keep the C handle opaque and independent of the replaceable FFT workspace.
 struct dw_assembly {
-    float *volume,*sum;
-    size_t width,plane,count;
+    int device;
+    deconlynx::GpuAssembly accumulator;
 };
 
 dw_assembly *gpu_assembly_new(int64_t m,int64_t n,int64_t p,size_t headroom,FILE *log)
 {
-    if(m<1 || n<1 || p<1 || m>INT_MAX/n ||
-       size_t(p)>=headroom/sizeof(float)/size_t(m*n)) return nullptr;
-    size_t plane=size_t(m*n),count=plane*p,bytes=(count+plane)*sizeof(float);
-    auto a=new dw_assembly{nullptr,nullptr,size_t(m),plane,count};
+    if(!deconlynx::GpuAssembly::fits(m,n,p,headroom)) return nullptr;
+    std::unique_ptr<dw_assembly> a(new(std::nothrow) dw_assembly{});
+    if(!a) return nullptr;
+    CUDA(cudaGetDevice(&a->device));
     // Make one optional allocation before processing any tiles. A failed
     // reservation must not discard partial output or poison later checks.
-    cudaError_t status=cudaMalloc(&a->volume,bytes);
+    cudaError_t status=a->accumulator.allocate(m,n,p,headroom);
     if(status!=cudaSuccess){
         if(status!=cudaErrorMemoryAllocation) CUDA(status);
         (void)cudaGetLastError();
-        delete a;
         return nullptr;
     }
-    a->sum=a->volume+count;
-    CUDA(cudaMemset(a->volume,0,bytes));
-    fprintf(log,"CUDA assembly allocation: %zu bytes including XY weights\n",bytes);
-    return a;
+    if(log) fprintf(log,"CUDA assembly allocation: %zu bytes including XY weights\n",
+                    a->accumulator.bytes());
+    return a.release();
 }
 
 struct roi {
@@ -404,7 +404,7 @@ __device__ static float ramp(int4 r,int x)
     return 1.f;
 }
 
-template<bool weights> __global__ void blend(dw_assembly a,roi r,const float *src,
+template<bool weights> __global__ void blend(deconlynx::AssemblyView a,roi r,const float *src,
                                              int pitch,int height,float offset,int count)
 {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -429,7 +429,7 @@ template<bool weights> __global__ void blend(dw_assembly a,roi r,const float *sr
 void gpu_assembly_weights(dw_assembly *a,const int64_t *pos,const int64_t *ext)
 {
     roi r=region(pos,ext);
-    blend<true><<<blocks(r.w*r.h),threads>>>(*a,r,nullptr,0,0,0,r.w*r.h);
+    blend<true><<<blocks(r.w*r.h),threads>>>(a->accumulator.view(),r,nullptr,0,0,0,r.w*r.h);
     CUDA(cudaGetLastError());
 }
 
@@ -439,30 +439,61 @@ void gpu_assembly_add(dw_assembly *a,const dw_gpu_plans *plans,const int64_t *po
     auto g=plans->workspace.view();
     roi r=region(pos,ext);
     int count=g->m*g->n*g->p;
-    blend<false><<<blocks(count),threads>>>(*a,r,previous?g->prev:g->x,
+    blend<false><<<blocks(count),threads>>>(a->accumulator.view(),r,previous?g->prev:g->x,
                                           g->a,g->b,offset,count);
     CUDA(cudaGetLastError());
     if(profile) CUDA(cudaStreamSynchronize(0));
 }
 
-void gpu_assembly_finish(dw_assembly *a,const char *path)
+static cudaError_t write_assembly(const deconlynx::GpuAssembly &a,const char *path,int &io)
 {
     // Stream the finished volume once into the existing TIFF/NPY pipeline.
     // Bounded staging avoids a second full-volume allocation in system RAM.
-    FILE *f=fopen(path,"wb");
-    const size_t chunk=4*1024*1024;
-    float *buf=new float[chunk];
-    if(!f){ perror(path); exit(EXIT_FAILURE); }
-    for(size_t i=0;i<a->count;i+=chunk){
-        size_t n=a->count-i;
+    const size_t limit=4*1024*1024;
+    const size_t chunk=a.count()<limit?a.count():limit;
+    std::unique_ptr<float[]> buf(new(std::nothrow) float[chunk]);
+    if(!buf){ io=ENOMEM; return cudaSuccess; }
+    std::unique_ptr<FILE,decltype(&fclose)> f(fopen(path,"wb"),&fclose);
+    if(!f){ io=errno?errno:EIO; return cudaSuccess; }
+    for(size_t i=0;i<a.count();i+=chunk){
+        size_t n=a.count()-i;
         if(n>chunk) n=chunk;
-        CUDA(cudaMemcpy(buf,a->volume+i,n*sizeof(float),cudaMemcpyDeviceToHost));
-        if(fwrite(buf,sizeof(float),n,f)!=n){ perror(path); exit(EXIT_FAILURE); }
+        auto status=cudaMemcpy(buf.get(),a.data()+i,n*sizeof(float),cudaMemcpyDeviceToHost);
+        if(status!=cudaSuccess) return status;
+        if(fwrite(buf.get(),sizeof(float),n,f.get())!=n){
+            io=errno?errno:EIO;
+            return cudaSuccess;
+        }
     }
-    if(fclose(f)){ perror(path); exit(EXIT_FAILURE); }
-    delete[] buf;
-    CUDA(cudaFree(a->volume));
-    delete a;
+    if(fclose(f.release())) io=errno?errno:EIO;
+    return cudaSuccess;
+}
+
+// Destroy the owner on its original GPU even if the caller changed devices.
+// Unwind staging, file and device storage before the CLI's fatal error path.
+static void close_assembly(dw_assembly *raw,const char *path)
+{
+    if(!raw) return;
+    std::unique_ptr<dw_assembly> owner(raw);
+    int device,io=0;
+    CUDA(cudaGetDevice(&device));
+    bool restore=device!=owner->device;
+    if(restore) CUDA(cudaSetDevice(owner->device));
+    auto status=path?write_assembly(owner->accumulator,path,io):cudaSuccess;
+    owner.reset();
+    if(restore) CUDA(cudaSetDevice(device));
+    CUDA(status);
+    if(io){ errno=io; perror(path); exit(EXIT_FAILURE); }
+}
+
+void gpu_assembly_finish(dw_assembly *a,const char *path)
+{
+    close_assembly(a,path);
+}
+
+void gpu_assembly_discard(dw_assembly **slot)
+{
+    if(slot) close_assembly(std::exchange(*slot,nullptr),nullptr);
 }
 
 int gpu_has_spectrum(const dw_gpu_plans *plans)

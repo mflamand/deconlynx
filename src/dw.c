@@ -471,6 +471,8 @@ void dw_opts_free(dw_opts ** sp)
 {
     dw_opts * s = sp[0];
 #ifdef DW_CUDA
+    /* An interrupted tiled run must not flush a partial accumulator. */
+    gpu_assembly_discard(&s->cuda_assembly);
     gpu_release_plans(&s->cuda_plans);
     gpu_free_choices(&s->cuda_choices);
 #endif
