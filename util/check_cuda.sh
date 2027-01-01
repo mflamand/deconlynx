@@ -4,6 +4,7 @@ unset DW_DISABLE_PSF_CACHE DW_DISABLE_TILE_CACHE DW_DISABLE_WEIGHT_CACHE
 unset DW_DISABLE_CUDA DW_DISABLE_OPENCL DW_DISABLE_CUDA_PSF DW_DISABLE_CUDA_INIT
 unset DW_DISABLE_CUDA_CROP
 unset DW_DISABLE_CUDA_ASSEMBLY
+unset DW_DISABLE_CUDA_GLOBAL_BG
 gpu=$(realpath "$1")
 cpu=$(realpath "${2:-$1}")
 tmp=$(mktemp -d)
@@ -83,6 +84,21 @@ args=(--iter 12 --float --threads 2 --verbose 0 --bq 1 --tilesize 40 --tilepad 5
 "$cpu" --method shb --out tiled_cpu.tif "${args[@]}"
 "$gpu" --method shbcuda --out tiled_gpu.tif "${args[@]}"
 ./check tiled_cpu.tif tiled_gpu.tif
+# The only zero is in the last tile. Automatic bg must match an explicit
+# post-offset value, independent of assembly strategy or tile order.
+vary=(--method shbcuda --iter 12 --float --threads 2 --verbose 0 --bq 1 --tilesize 40 --tilepad 5 varying.tif psf.tif)
+"$gpu" --out global.tif --offset 3 "${vary[@]}"
+test "$(grep -c '^CUDA global background: 3 (offset 3)' global.tif.log.txt)" -eq 1
+if grep -q '^Setting the background level' global.tif.log.txt; then exit 1; fi
+"$gpu" --out fixed.tif --offset 3 --bg 3 "${vary[@]}"
+if grep -q '^CUDA global background:' fixed.tif.log.txt; then exit 1; fi
+./check fixed.tif global.tif | grep -Fx 'relative L2: 0'
+DW_DISABLE_CUDA_ASSEMBLY=1 "$gpu" --out floor.tif --offset 0 "${vary[@]}"
+"$gpu" --out fixed_floor.tif --offset 0 --bg 0.01 "${vary[@]}"
+./check fixed_floor.tif floor.tif | grep -Fx 'relative L2: 0'
+DW_DISABLE_CUDA_GLOBAL_BG=1 "$gpu" --out local.tif --offset 3 "${vary[@]}"
+test "$(grep -c '^Setting the background level' local.tif.log.txt)" -eq 4
+test "$(grep -c '^Setting the background level' tiled_cpu.tif.log.txt)" -eq 4
 test "$(grep -c 'cuFFT plans: created' tiled_gpu.tif.log.txt)" -ge 2
 # A cache hit must not allocate another workspace. Check the size even
 # when a transform needs no external scratch on this GPU.

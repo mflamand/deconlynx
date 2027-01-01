@@ -1738,7 +1738,10 @@ void dw_usage(__attribute__((unused)) const int argc, char ** argv, const dw_opt
            "Set output format to 32-bit float (default is 16-bit \n\t"
            "int) and disable scaling\n");
     printf("  --bg l\n\t"
-           "Set background level, l\n");
+           "Set background level, l (overrides automatic estimation)\n");
+#ifdef DW_CUDA
+    printf("\tTiled CUDA SHB estimates one background for the entire image.\n");
+#endif
     printf("  --offset l\n\t"
            "Set a positive offset that will be added to the image during\n\t"
            "processing and remove before saving to disk. Can help to mitigate\n\t"
@@ -2114,6 +2117,35 @@ static void profile_host(dw_opts *s, struct timespec *start, const char *phase)
 #ifdef DW_CUDA
 static i64 expanded_dim(i64,i64,int);
 
+// Read the same float samples as tiling_get_tile_raw, once in image order.
+// Bounded storage keeps this usable even when assembly falls back to disk.
+static float cuda_global_background(const char *path, size_t remaining, float offset)
+{
+    const size_t chunk=1024*1024;
+    FILE *f=fopen(path,"rb");
+    float *buf=fim_malloc(chunk*sizeof(*buf));
+    if(!f || !buf || !remaining){
+        fprintf(stderr,"CUDA: cannot read the image for background estimation\n");
+        exit(EXIT_FAILURE);
+    }
+    float minimum=INFINITY;
+    while(remaining){
+        size_t n=remaining<chunk ? remaining : chunk;
+        if(fread(buf,sizeof(*buf),n,f)!=n){
+            fprintf(stderr,"CUDA: incomplete raw image during background estimation\n");
+            exit(EXIT_FAILURE);
+        }
+        float m=fim_min(buf,n);
+        if(m<minimum) minimum=m;
+        remaining-=n;
+    }
+    fclose(f);
+    fim_free(buf);
+    // The normal SHB minimum sees offset-adjusted samples. Addition of a
+    // constant preserves their ordering, so only the minimum needs shifting.
+    return shb_auto_background(minimum+offset);
+}
+
 // Preserve the selected FFTs: budget the accumulator only from space left
 // after the largest actual tile, including cuFFT scratch and 15% reserve.
 static dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i64 pN,i64 pP)
@@ -2243,8 +2275,25 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
         printf("Dumping %s to %s (for quicker io)\n", s->imFile, raw_source);
     }
 
-    fim_to_raw(s->imFile, raw_source);
+    if(fim_to_raw(s->imFile, raw_source)!=0){
+        fprintf(stderr,"Cannot prepare tiled input: %s\n",s->imFile);
+        exit(EXIT_FAILURE);
+    }
     profile_host(s,&stamp,"input");
+#ifdef DW_CUDA
+    // Freeze only automatic tiled CUDA estimates, never a user's --bg.
+    // Restore both fields after the loop: callers may reuse dw_opts.
+    const int global_bg=s->method==DW_METHOD_SHBCUDA && s->bg_auto &&
+                        s->nIter!=0 && !getenv("DW_DISABLE_CUDA_GLOBAL_BG");
+    const float saved_bg=s->bg;
+    if(global_bg){
+        s->bg=cuda_global_background(raw_source,(size_t)M*N*P,s->offset);
+        s->bg_auto=0;
+        fprintf(s->log,"CUDA global background: %.9g (offset %.9g)\n",s->bg,s->offset);
+        if(s->verbosity>1) printf("CUDA global background: %.9g\n",s->bg);
+        profile_host(s,&stamp,"global_background");
+    }
+#endif
 
     if(s->verbosity > 10){
         printf("Writing to imdump.tif\n");
@@ -2343,6 +2392,10 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
         // free(tpsf);
     }
 #ifdef DW_CUDA
+    if(global_bg){
+        s->bg_auto=1;
+        s->bg=saved_bg;
+    }
     if(s->cuda_assembly){
         profile_host(s,&stamp,NULL);
         gpu_assembly_finish(s->cuda_assembly,raw_target);

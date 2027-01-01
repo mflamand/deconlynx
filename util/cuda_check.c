@@ -20,10 +20,13 @@ static void generate(const char *path,int w,int h,int d,int psf)
         for(int y=0;y<h;y++){
             for(int x=0;x<w;x++){
                 double a=x-w/2,b=y-h/2,c=z-d/2;
-                row[x]=psf ? exp(-.3*sq(a)-.4*sq(b)-.21*sq(c))*(1+.03*a)
+                row[x]=psf>0 ? exp(-.3*sq(a)-.4*sq(b)-.21*sq(c))*(1+.03*a)
                     : 8+500*exp(-.13*sq(a)-.16*sq(b)-.08*sq(c))
                        +170*exp(-.28*sq(x-1)-.25*sq(y-4)-.2*sq(z-1))
                        +((x*31+y*17+z*11)%7);
+                // Only the last tile sees this minimum. A first-tile or
+                // first-plane estimate cannot match the whole-image result.
+                if(psf<0 && x==w-1 && y==h-1 && z==d-1) row[x]=0.f;
                 // Equal maxima in separate CUDA blocks exercise the first-index
                 // tie break. Neither peak lies at the geometric centre.
                 if(psf==2 && ((x==3 && y==2 && z==2) ||
@@ -41,6 +44,7 @@ int main(int argc,char **argv)
         // An odd width exercises unequal tile sizes. The asymmetric PSF and
         // off-center feature make a mistaken adjoint or boundary shift visible.
         generate("image.tif",65,52,13,0);
+        generate("varying.tif",65,52,13,-1);
         generate("psf.tif",11,9,7,1);
         generate("tied.tif",11,9,7,2);
         return 0;

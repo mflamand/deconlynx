@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Tiled CUDA background
+
+- Estimate one background per image using the untiled SHB minimum and
+  offset rule. Explicit `--bg` still wins. For previous results, set
+  `DW_DISABLE_CUDA_GLOBAL_BG=1` to restore per-tile estimates.
+
 ### GPU-resident tile assembly
 
 - Blend CUDA SHB tiles directly from device iterates into an output volume

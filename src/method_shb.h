@@ -25,6 +25,13 @@
 
 /* Wang and Miller Scaled Heavy Ball */
 
+/* Both whole-image and tiled SHB apply the same floor after the offset.
+ * Explicit --bg values bypass this automatic estimate. */
+static inline float shb_auto_background(float minimum)
+{
+    return minimum < 1e-2f ? 1e-2f : minimum;
+}
+
 float * deconvolve_shb(float * restrict im,
                        const int64_t M, const int64_t N, const int64_t P,
                        float * restrict psf,

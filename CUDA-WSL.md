@@ -188,6 +188,22 @@ Look for `SHB initialization: CUDA flat` in the log. Set
 then unset it for normal use. The identity and low-pass starts always use
 the host path. PSF preparation is controlled independently.
 
+## Automatic background for tiled CUDA SHB
+
+Without `--bg`, tiled CUDA SHB uses the same rule as untiled SHB:
+`max(0.01, min(input) + offset)`. The minimum is measured across the
+entire stack, not separately in each tile. The minimum scan uses a 4 MiB
+host buffer and one sequential pass over the temporary float input.
+The automatic estimate applies to both GPU and disk assembly. Look for
+`CUDA global background:` once per image, or `PROFILE host global_background`
+for scan time when profiling.
+
+An explicit `--bg` is used as supplied, with no offset added or minimum
+scan. Set `DW_DISABLE_CUDA_GLOBAL_BG=1` to recover the old per-tile
+estimate for comparison. CPU and OpenCL behavior is unchanged. Changing
+the background can change results; this does not eliminate differences
+due to tile boundaries, padding or PSF cropping.
+
 ## GPU-resident tile assembly
 
 Tiled CUDA SHB tries to keep the output on the device. Before any tile is
