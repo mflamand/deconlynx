@@ -30,7 +30,8 @@ dw: deconlynx
 endif
 dwbw = dw_bw
 
-CFLAGS += -std=gnu11 -Wall -Wextra
+CFLAGS += -std=gnu17 -Wall -Wextra
+CXXFLAGS += -std=c++20 -Wall -Wextra
 
 CFLAGS+=-Isrc/kdtree/include
 
@@ -395,6 +396,7 @@ fft.o \
 fim_tiff.o \
 dw.o \
 deconwolf_cli.o \
+cli_identity.o \
 dw_maxproj.o \
 dw_util.o \
 method_identity.o \
@@ -433,13 +435,16 @@ $(info Everything looks ok)
 all: trafo kdtree dw $(dwbw)
 
 $(dw): $(dw_OBJECTS) $(dw_DEPENDS)
-	$(CC) $(CFLAGS) -o $@ $^ $(dw_LIBRARIES)
+	$(CXX) $(filter-out -std=%,$(CFLAGS)) $(CXXFLAGS) -o $@ $^ $(dw_LIBRARIES)
 
 $(dwbw): $(dwbw_OBJECTS)
 	$(CC) $(CFLAGS) -DSTANDALONE src/dw_bwpsf.c -o $@ $^ $(dwbw_LIBRARIES)
 
 %.o: $(SRCDIR)%.c
 	$(CC) $(CFLAGS) -c $<
+
+cli_identity.o: $(SRCDIR)cli_identity.cpp $(SRCDIR)cli_identity.h $(SRCDIR)dw_version.h
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 clean:
 	rm -f *.o

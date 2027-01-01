@@ -5,7 +5,7 @@ an independent fork of [Deconwolf](https://github.com/elgw/deconwolf)[^1],
 not an official Deconwolf release. It retains the original Scaled Heavy
 Ball (SHB) algorithm, CPU and OpenCL implementations, and PSF tools.
 
-The experimental `cuda-wsl` branch adds a CUDA/cuFFT implementation of SHB.
+The `cpp-core` branch builds on the CUDA/cuFFT SHB backend from `cuda-wsl`.
 With `--gpu`, DeconLynx selects CUDA, OpenCL or CPU before processing.
 On CUDA, it sizes tiles using available GPU memory. The optional
 [`--cuda-fft-auto` planner](#experimental-cuda-fft-tuning) compares FFT
@@ -39,6 +39,19 @@ paths. Both names print `DeconLynx (based on Deconwolf 0.4.7)` with
 
 See the [build and validation guide](CUDA-WSL.md), [change history](CHANGELOG.md)
 and [project credits](AUTHORS.md).
+
+## Mixed C17 and C++20 builds
+
+The main executable now requires a **C++20 host compiler** alongside a
+GNU C17 compiler, including for CPU-only builds. Use CMake 3.21 or newer
+for the top-level build. CUDA remains optional in CMake and uses its own
+C++17 mode. The native Windows script uses Clang for C and C++ and nvcc
+for CUDA. Start with a fresh build directory when changing branches.
+
+The C command-line interface calls a small C++ module through
+[`cli_identity.h`](src/cli_identity.h). Run `deconlynx --version` to check
+that the mixed-language executable links and reports the existing upstream
+attribution. The numerical backends have not been ported to C++20.
 
 ## Native Windows build with LLVM 23
 

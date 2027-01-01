@@ -47,14 +47,13 @@
 # TODO:
 # Check https://learn.microsoft.com/en-us/cpp/error-messages/compiler-warnings/compiler-warning-level-3-c4996?view=msvc-170
 
-cmake_minimum_required(VERSION 3.9)
+# CMake 3.21 adds C_STANDARD 17. Keep the three language modes independent.
+cmake_minimum_required(VERSION 3.21)
 
 project(deconwolf
   DESCRIPTION "Deconvolution of wide field images"
   VERSION 0.4.7
-  LANGUAGES C)
-
-set (CMAKE_C_STANDARD 99)
+  LANGUAGES C CXX)
 
 option (ENABLE_GPU "Enable GPU/OpenCL" ON)
 option (ENABLE_CUDA "Build the NVIDIA cuFFT SHB backend" OFF)
@@ -84,6 +83,7 @@ endif()
 
 set(dw_SOURCES
   src/deconwolf_cli.c
+  src/cli_identity.cpp
   src/dw.c
   src/dw_background.c
   src/dw_dots.c
@@ -143,6 +143,12 @@ set(dw_bw_SOURCES
   endif()
 
   add_executable(dw_bw ${dw_bw_SOURCES})
+  # C sources rely on GNU extensions. Do not pass C flags to C++ or nvcc,
+  # or change the language defaults of the bundled C libraries.
+  set_target_properties(dw dw_bw PROPERTIES
+    C_STANDARD 17 C_STANDARD_REQUIRED YES C_EXTENSIONS YES)
+  set_target_properties(dw PROPERTIES
+    CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
   set_target_properties(dw_bw PROPERTIES VERSION ${PROJECT_VERSION})
   target_compile_definitions(dw_bw PUBLIC STANDALONE) # set -DSTANDALONE
 
@@ -354,11 +360,11 @@ set(dw_bw_SOURCES
   # Keep CUDA opt-in: CPU/OpenCL users need neither nvcc nor the CUDA runtime.
   # The C sources only see the small C ABI; nvcc compiles the kernels separately.
   if(ENABLE_CUDA)
-    cmake_minimum_required(VERSION 3.18)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
     add_library(dw_cuda STATIC src/shb_cuda.cu)
-    set_target_properties(dw_cuda PROPERTIES CUDA_STANDARD 17 INTERPROCEDURAL_OPTIMIZATION FALSE)
+    set_target_properties(dw_cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES
+                          INTERPROCEDURAL_OPTIMIZATION FALSE)
     # On Linux, prefer static CUDA libraries so CPU/OpenCL can start even
     # when the machine has no toolkit or driver. The driver is probed later.
     if(UNIX AND TARGET CUDA::cufft_static AND TARGET CUDA::cudart_static)

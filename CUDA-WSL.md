@@ -2,7 +2,7 @@
 
 [DeconLynx](README.md) is an independent fork based on
 [this Deconwolf revision](https://github.com/elgw/deconwolf/commit/76c7bbe1d0713a9ed330740dd2052afd3b84741d).
-Build the `cuda-wsl` branch for these tests. The native Windows build
+Build the `cpp-core` branch for these tests. The native Windows build
 produces `deconlynx.exe` and a compatibility copy named `dw-cuda.exe`.
 Linux and WSL2 use `deconlynx` with `dw` as a relative symlink.
 The CMake build target remains `dw` for compatibility, and `DW_*` settings
@@ -13,9 +13,12 @@ Tested on Ubuntu 24.04, CUDA 13.1, GeForce RTX 3080 (10 GiB). No system install 
 
 ## Build from this repository in Ubuntu
 
-Use CMake 3.18 or newer, GCC, FFTW3 (float/OpenMP and double), GSL, libpng, libtiff,
+Use CMake 3.21 or newer, GCC (GNU C17), G++ (C++20),
+FFTW3 (float/OpenMP and double), GSL, libpng, libtiff,
 and the CUDA toolkit with cuFFT. Verify GPU visibility with nvidia-smi.
 Architecture 86 is for this RTX 3080. Adjust it for other GPUs.
+Host C++20 does not change the CUDA C++17 compiler mode. To choose a
+specific host compiler pair, set `CC` and `CXX` before the first configure.
 
 ```bash
 cmake -S . -B ~/dw-build-cuda -DENABLE_GPU=ON -DENABLE_CUDA=ON \

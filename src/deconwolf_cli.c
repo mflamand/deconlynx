@@ -29,7 +29,7 @@
 #include "dw_maxproj.h"
 #include "dw_tiff_merge.h"
 #include "dw_imshift.h"
-#include "dw_version.h"
+#include "cli_identity.h"
 #ifndef WINDOWS
 #include "dw_nuclei.h"
 #endif
@@ -52,14 +52,10 @@
 #include "tiling.h"
 #include "sparse_preprocess_cli.h"
 
-/* The generated version number identifies upstream, not a DeconLynx release. */
-static const char cli_identity[] =
-    "DeconLynx (based on Deconwolf " deconwolf_version ")";
-
 static int
 deconwolf_cli_help(int argc, char ** argv)
 {
-    puts(cli_identity);
+    puts(deconlynx_cli_identity());
     printf("usage: %s [--version] <command> [<options>]\n", argv[0]);
     printf("\n");
     printf("main commands\n");
@@ -96,7 +92,7 @@ deconwolf_cli_help(int argc, char ** argv)
 static int
 deconwolf_cli_version(int argc, char ** argv)
 {
-    puts(cli_identity);
+    puts(deconlynx_cli_identity());
     return EXIT_SUCCESS;
 }
 
