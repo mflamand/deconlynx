@@ -233,6 +233,13 @@ test "$(grep -c 'Tile buffers: reused; weight cache: miss' fresh.tif.log.txt)" -
 for q in 0 2; do
     args=(--method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq "$q" --tilesize 40 --tilepad 5 image.tif psf.tif)
     "$gpu" --out "reuse$q.tif" "${args[@]}"
+    # An odd update count swaps current and previous. On the next tile,
+    # the host seed must upload to the current owner, not always estimate A.
+    "$gpu" --start_id --out "seed$q.tif" "${args[@]}"
+    DW_DISABLE_TILE_CACHE=1 "$gpu" --start_id --out "freshseed$q.tif" "${args[@]}"
+    test "$(grep -c '^SHB initialization: host upload' "seed$q.tif.log.txt")" -eq 4
+    test "$(grep -c '^Tile buffers: reused' "seed$q.tif.log.txt")" -eq 2
+    ./check "freshseed$q.tif" "seed$q.tif" | grep -Fx 'relative L2: 0'
     DW_CUDA_WORK_BUFFER=shared "$gpu" --out "alias$q.tif" "${args[@]}"
     test "$(grep -c '^CUDA work buffer: shared;' "alias$q.tif.log.txt")" -eq 4
     test "$(grep -c '^Tile buffers: reused' "alias$q.tif.log.txt")" -eq 2

@@ -1,6 +1,7 @@
 #include "shb_cuda.h"
 #include <cuda_runtime.h>
 #include "gpu_buffer.hpp"
+#include "gpu_volume.hpp"
 #include "volume.hpp"
 #include "gpu_assembly.hpp"
 #include <cerrno>
@@ -60,24 +61,28 @@ struct dw_gpu {
 };
 static_assert(std::is_trivially_copyable_v<dw_gpu>);
 using deconlynx::GpuBuffer;
+using deconlynx::GpuVolume;
 using deconlynx::CufftPlan;
 using deconlynx::VolumeShape;
 using deconlynx::VolumeView;
 using grid=VolumeShape; // The planner's grid is a logical real-space shape.
 
 // The reduced X axis is specific to R2C, not a property of every volume.
-static size_t frequencies(VolumeShape s)
+static VolumeShape spectrum_shape(VolumeShape s)
 {
-    return VolumeShape{s.x/2+1,s.y,s.z}.volume();
+    return {s.x/2+1,s.y,s.z};
 }
 
 // Roles swap each iteration, but the two allocations never change owners.
 // In shared mode real_work stays empty: work merely aliases spectrum.
 struct GpuTile {
     dw_gpu view{};
-    GpuBuffer<float> image,estimate_a,estimate_b,real_work,weights;
+    GpuVolume<float> image,estimate_a,estimate_b,real_work;
+    // Weights can hold packed words or a bounded staging buffer, not
+    // necessarily one float per voxel. Keep their raw capacity explicit.
+    GpuBuffer<float> weights;
     GpuBuffer<unsigned> minimum,offset;
-    GpuBuffer<cufftComplex> spectrum;
+    GpuVolume<cufftComplex> spectrum;
     GpuBuffer<double> error;
     std::unique_ptr<float[]> host_weights;
 
@@ -86,6 +91,13 @@ struct GpuTile {
 };
 
 // Publish a borrowed pointer only after the allocation has succeeded.
+template<class T>
+static cudaError_t bind_volume(GpuVolume<T> &owner,T *&view,VolumeShape shape)
+{
+    auto status=owner.allocate(shape);
+    if(status==cudaSuccess) view=owner.data();
+    return status;
+}
 template<class T>
 static cudaError_t bind_buffer(GpuBuffer<T> &owner,T *&view,size_t count)
 {
@@ -227,7 +239,7 @@ static size_t compact_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b
 {
     const auto padded=VolumeShape::from(a,b,c),input=VolumeShape::from(m,n,p);
     if(!padded.fits_int() || !padded.contains(input)) return SIZE_MAX;
-    size_t bytes=buffer_bytes(input.volume(),padded.volume(),frequencies(padded),weighted && !packed,true);
+    size_t bytes=buffer_bytes(input.volume(),padded.volume(),spectrum_shape(padded).volume(),weighted && !packed,true);
     if(packed) bytes+=weight_cap(padded.volume());
     if(bytes>budget) return bytes;
     size_t peak=0;
@@ -317,7 +329,7 @@ public:
         auto &g=tile_->view;
         g.m=input.x; g.n=input.y; g.p=input.z;
         g.a=shape_.x; g.b=shape_.y; g.c=shape_.z;
-        g.total=int(shape_.volume()); g.freq=int(frequencies(shape_));
+        g.total=int(shape_.volume()); g.freq=int(spectrum_shape(shape_).volume());
         g.forward=forward(); g.inverse=inverse();
         g.packed=packed; g.row_extra=shared?2-(g.a&1):0;
         g.required=buffer_bytes(input.volume(),g.total,g.freq,false,shared)+scratch_bytes();
@@ -331,10 +343,10 @@ public:
     {
         auto &t=*tile_;
         auto &g=t.view;
-        auto status=bind_buffer(t.spectrum,g.spectrum,g.freq);
+        auto status=bind_volume(t.spectrum,g.spectrum,spectrum_shape(shape_));
         if(status!=cudaSuccess) return status;
         if(!g.row_extra){
-            status=t.real_work.allocate(g.total);
+            status=t.real_work.allocate(shape_);
             if(status!=cudaSuccess) return status;
         }
         // The estimates never alias spectrum, only disposable real work can.
@@ -345,9 +357,9 @@ public:
     {
         auto &t=begin_tile(input,shared,packed);
         auto &g=t.view;
-        CUDA(bind_buffer(t.image,g.image,input.volume()));
-        CUDA(bind_buffer(t.estimate_a,g.x,g.total));
-        CUDA(bind_buffer(t.estimate_b,g.prev,g.total));
+        CUDA(bind_volume(t.image,g.image,input));
+        CUDA(bind_volume(t.estimate_a,g.x,shape_));
+        CUDA(bind_volume(t.estimate_b,g.prev,shape_));
         if(weighted && !packed){
             CUDA(bind_buffer(t.weights,g.weight,g.total));
             g.weight_bytes=t.weights.bytes();
@@ -359,7 +371,7 @@ public:
 struct dw_gpu_plans {
     dw_gpu_plans(int device,grid shape):workspace(device,shape) {}
     GpuWorkspace workspace;
-    GpuBuffer<cufftComplex> psf;
+    GpuVolume<cufftComplex> psf;
     dw_psf_key key{};
 };
 
@@ -721,19 +733,18 @@ static int smooth_length(int base,int largest,int alignment)
 // to abort a job for which the original layout already passed preflight.
 static double time_pair(grid d,bool shared)
 {
-    GpuBuffer<float> real_storage;
-    GpuBuffer<cufftComplex> frequency_storage;
+    GpuVolume<float> real_storage;
+    GpuVolume<cufftComplex> frequency_storage;
     int device;
     if(cudaGetDevice(&device)!=cudaSuccess) return 0;
     GpuWorkspace trial(device,d);
     float *real=nullptr;
     cufftComplex *freq=nullptr;
     double ms=0;
-    size_t bytes=d.volume()*sizeof(float);
     if(trial.prepare(nullptr) &&
-       bind_buffer(real_storage,real,d.volume())==cudaSuccess &&
-       bind_buffer(frequency_storage,freq,frequencies(d))==cudaSuccess &&
-       cudaMemset(real,0,bytes)==cudaSuccess){
+       bind_volume(real_storage,real,d)==cudaSuccess &&
+       bind_volume(frequency_storage,freq,spectrum_shape(d))==cudaSuccess &&
+       cudaMemset(real,0,real_storage.bytes())==cudaSuccess){
         // Mirror the SHB update: the estimate stays packed and read-only.
         // Only the inverse results and the adjoint input can alias spectrum.
         float *work=GpuWorkspace::work_pointer(shared,freq,real);
@@ -1043,13 +1054,16 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
                     buffers ? "reused" : "allocated",!weighted ? "off" : weights ? "hit" : "miss");
     gpu_profile_mark(profile,"buffers");
     // gpu_step swaps the pointers. Reset both regardless of iteration parity.
-    CUDA(cudaMemcpy(g->image,image,sizeof(float)*m*n*p,cudaMemcpyHostToDevice));
+    auto &tile=*ws.tile();
+    CUDA(tile.image.upload(VolumeView<const float>::contiguous(image,input,input.volume())));
     if(profile) CUDA(cudaStreamSynchronize(0));
     gpu_profile_mark(profile,"upload");
     if(x){
         // Identity, low-pass and the explicit host control supply an array.
-        CUDA(cudaMemcpy(g->x,x,sizeof(float)*g->total,cudaMemcpyHostToDevice));
-        CUDA(cudaMemcpy(g->prev,g->x,sizeof(float)*g->total,cudaMemcpyDeviceToDevice));
+        // Odd iteration counts can leave estimate_b in the current role.
+        auto &current=g->x==tile.estimate_a.data()?tile.estimate_a:tile.estimate_b;
+        CUDA(current.upload(VolumeView<const float>::contiguous(x,padded,g->total)));
+        CUDA(cudaMemcpy(g->prev,g->x,current.bytes(),cudaMemcpyDeviceToDevice));
     } else {
         initialize_flat<<<blocks(g->total),threads>>>(g->x,g->prev,g->total,flat_value);
         CUDA(cudaGetLastError());
@@ -1065,9 +1079,10 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
         std::memcpy(copy,key.data,count*sizeof(float));
         plans->key={copy,key.m,key.n,key.p};
         auto start=std::chrono::steady_clock::now();
-        if(!plans->psf) CUDA(plans->psf.allocate(g->freq));
+        if(!plans->psf) CUDA(plans->psf.allocate(spectrum_shape(padded)));
         if(psf)
-            CUDA(cudaMemcpy(plans->psf.data(),psf,plans->psf.bytes(),cudaMemcpyHostToDevice));
+            CUDA(plans->psf.upload(VolumeView<const cufftComplex>::contiguous(
+                static_cast<const cufftComplex *>(psf),spectrum_shape(padded),g->freq)));
         else
             transform_psf(*g,key,plans->psf.data());
         if(log) fprintf(log,"PSF transform: %s\n",psf ? "FFTW" : "cuFFT");
@@ -1315,7 +1330,7 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
     gpu_release_plans(slot);
     if(!d.fits_int() || !d.contains(input) || d.x<key.m || d.y<key.n || d.z<key.p)
         return SIZE_MAX;
-    size_t total=d.volume(), freq=frequencies(d);
+    size_t total=d.volume(), freq=spectrum_shape(d).volume();
     size_t dense=freq*sizeof(cufftComplex);
     size_t base=buffer_bytes(input.volume(),total,freq,false,true)-dense;
     size_t tables=psf_cache::table_bytes(unsigned(freq))+8*((total+127)/128)+8;
@@ -1339,7 +1354,7 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
     if(base+tables>cap) return reject();
     auto &tile=ws.begin_tile(input,true,true);
     auto g=&tile.view;
-    if(bind_buffer(tile.estimate_b,g->prev,total)!=cudaSuccess ||
+    if(bind_volume(tile.estimate_b,g->prev,d)!=cudaSuccess ||
        ws.allocate_transform()!=cudaSuccess) return reject();
     // PSF padding needs separate real storage only until the transform ends.
     auto work=std::exchange(g->work,g->prev);
@@ -1368,8 +1383,8 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
         return amount;
     }
     // Reserve the rest now so a failed allocation still permits tiling.
-    if(bind_buffer(tile.estimate_a,g->x,total)!=cudaSuccess ||
-       bind_buffer(tile.image,g->image,input.volume())!=cudaSuccess) return reject();
+    if(bind_volume(tile.estimate_a,g->x,d)!=cudaSuccess ||
+       bind_volume(tile.image,g->image,input)!=cudaSuccess) return reject();
     size_t n=size_t(key.m)*key.n*key.p;
     auto copy=new float[n];
     std::memcpy(copy,key.data,n*sizeof(float));

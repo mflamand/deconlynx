@@ -155,6 +155,31 @@ c++ -std=c++20 -O1 -fsanitize=address,undefined util/check_host_volume.cpp \
 /tmp/check_host
 ```
 
+### GPU image ownership
+
+[`GpuVolume<T>`](src/gpu_volume.hpp) combines a move-only `GpuBuffer<T>`
+with a checked `VolumeShape`. Its `view()` borrows device memory without
+copying it. Pass the view to a kernel, not the owner. A const owner returns
+a read-only view. Keep the allocating GPU current until cleanup.
+
+- `allocate(shape)` rejects empty or overflowing shapes and occupied owners.
+  Moving transfers the shape and device pointer together. `reset()` empties
+  the volume. Neither operation copies voxels.
+- `upload(host.view().as_const())` and `download(host.view())` return CUDA
+  status codes. Host and device dimensions must match exactly. Padded host
+  views transfer only their logical voxels, leaving gaps untouched.
+- SHB stores the input at its original dimensions, both estimates at the
+  padded dimensions and the R2C spectrum at `(X/2 + 1, Y, Z)` using integer
+  division. In shared mode the real work pointer borrows spectrum storage.
+  Scratch, packed streams and variable-sized weight buffers are not volumes.
+
+Run the [GPU volume test](util/check_gpu_volume.cu) on a CUDA GPU:
+
+```bash
+nvcc -std=c++17 -arch=native util/check_gpu_volume.cu -o /tmp/check_gpu_volume
+compute-sanitizer --tool memcheck --leak-check full /tmp/check_gpu_volume
+```
+
 ## Native Windows build with LLVM 23
 
 The tested Windows x64 build uses LLVM 23.1.7. The
