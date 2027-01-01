@@ -1222,6 +1222,7 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
             break;
         case 'p':
             s->tiling_padding = atoi(optarg);
+            s->tilepad_set = 1;
             break;
         case 'u':
             free(s->tempFolder);
@@ -1691,7 +1692,7 @@ void dw_usage(__attribute__((unused)) const int argc, char ** argv, const dw_opt
 #ifdef DW_CUDA
     printf("  --cuda-latest\n\tSave the latest update with shbcuda or --gpu, including fallback.\n");
     printf("  --cuda-profile\n\tLog host phases and CUDA event timings when using CUDA.\n");
-    printf("  --cuda-fft-auto\n\tCompare VRAM-safe CUDA grids and tile layouts (bq 1/2); results may change.\n");
+    printf("  --cuda-fft-auto\n\tTune FFT grids within the first fitting CUDA layout (bq 1/2); results may change.\n");
 #endif
     printf("  --tilesize N\n\t"
 #ifdef DW_CUDA
@@ -1701,7 +1702,7 @@ void dw_usage(__attribute__((unused)) const int argc, char ** argv, const dw_opt
            "to N voxels in x and y.\n");
     printf("  --tilepad N\n\t"
            "Sets the tiles to overlap by N voxels in tile mode \n\t"
-           "(default: %d)\n", s->tiling_padding);
+           "(default: 192 for CUDA SHB, %d otherwise)\n", s->tiling_padding);
     printf("  --prefix str\n\t"
            "Set the prefix of the output files (default: '%s')\n",
            s->prefix);
@@ -2119,7 +2120,7 @@ static i64 expanded_dim(i64,i64,int);
 
 // Read the same float samples as tiling_get_tile_raw, once in image order.
 // Bounded storage keeps this usable even when assembly falls back to disk.
-static float cuda_global_background(const char *path, size_t remaining, float offset)
+static float cuda_image_stats(const char *path, size_t remaining, float offset, double *total)
 {
     const size_t chunk=1024*1024;
     FILE *f=fopen(path,"rb");
@@ -2137,6 +2138,12 @@ static float cuda_global_background(const char *path, size_t remaining, float of
         }
         float m=fim_min(buf,n);
         if(m<minimum) minimum=m;
+        // Match the offset rounding seen by the untiled SHB initializer.
+        if(total){
+            if(offset>0) fim_add_scalar(buf,n,offset);
+            // fim_sum returns float. Avoid rounding every chunk separately.
+            for(size_t j=0;j<n;j++) *total+=buf[j];
+        }
         remaining-=n;
     }
     fclose(f);
@@ -2146,13 +2153,21 @@ static float cuda_global_background(const char *path, size_t remaining, float of
     return shb_auto_background(minimum+offset);
 }
 
+// Keep the global optical support unless a circular or BQ1 grid cannot
+// represent it. Only those exceptional shapes need a tile-specific crop.
+static int fits_global_psf(i64 m,i64 n,i64 p,i64 u,i64 v,i64 w,int bq)
+{
+    if(!bq) return u<=m && v<=n && w<=p;
+    return bq==2 || (u<=2*m-1 && v<=2*n-1 && w<=2*p-1);
+}
+
 // Preserve the selected FFTs: budget the accumulator only from space left
-// after the largest actual tile, including cuFFT scratch and 15% reserve.
+// after the largest actual tile, including cuFFT scratch and driver reserve.
 static dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i64 pN,i64 pP)
 {
     if(s->nIter==0 || s->fulldump || s->onetile || getenv("DW_DISABLE_CUDA_CROP") ||
        getenv("DW_DISABLE_CUDA_ASSEMBLY")) return NULL;
-    size_t avail=gpu_free_bytes(),budget=avail-avail*15/100,peak=0;
+    size_t budget=dw_cuda_budget(gpu_free_bytes()),peak=0;
     i64 shapes[32][2];
     int count=0,bq=s->borderQuality;
     for(int i=0;i<T->nTiles;i++){
@@ -2166,12 +2181,13 @@ static dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i6
         if(count==32) return NULL;
         shapes[count][0]=m; shapes[count++][1]=n;
         i64 u=pM,v=pN,w=pP;
-        dw_opts quiet=*s;
-        quiet.verbosity=0;
-        float *copy=fim_copy(psf,u*v*w);
-        fim_normalize_sum1(copy,u,v,w);
-        copy=psf_autocrop(copy,&u,&v,&w,m,n,p,&quiet);
-        fim_free(copy);
+        if(!fits_global_psf(m,n,p,u,v,w,bq)){
+            dw_opts quiet=*s;
+            quiet.verbosity=0;
+            float *copy=fim_copy(psf,u*v*w);
+            copy=psf_autocrop(copy,&u,&v,&w,m,n,p,&quiet);
+            fim_free(copy);
+        }
         i64 a=expanded_dim(m,u,bq),b=expanded_dim(n,v,bq),c=expanded_dim(p,w,bq);
         size_t need;
         if(s->cuda_fft_auto && bq>0){
@@ -2196,7 +2212,7 @@ static dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i6
 
 static int
 deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
-                 const float * restrict psf, const int64_t pM, const int64_t pN, const int64_t pP,
+                 float * restrict psf, const int64_t pM, const int64_t pN, const int64_t pP,
                  dw_opts * s)
 {
     ftif_t * ftif = fim_tiff_new(s->log, s->verbosity);
@@ -2286,12 +2302,28 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
     const int global_bg=s->method==DW_METHOD_SHBCUDA && s->bg_auto &&
                         s->nIter!=0 && !getenv("DW_DISABLE_CUDA_GLOBAL_BG");
     const float saved_bg=s->bg;
-    if(global_bg){
-        s->bg=cuda_global_background(raw_source,(size_t)M*N*P,s->offset);
-        s->bg_auto=0;
-        fprintf(s->log,"CUDA global background: %.9g (offset %.9g)\n",s->bg,s->offset);
-        if(s->verbosity>1) printf("CUDA global background: %.9g\n",s->bg);
-        profile_host(s,&stamp,"global_background");
+    // Experimental control: reproduce the untiled CPU flat start, not
+    // the mean of the overlapping tiles or the optimized GPU FFT volume.
+    const char *init=getenv("DW_CUDA_GLOBAL_INIT");
+    s->cuda_global_init=s->method==DW_METHOD_SHBCUDA && s->nIter!=0 &&
+        s->start_condition==DW_START_FLAT && init && strcmp(init,"1")==0;
+    if(global_bg || s->cuda_global_init){
+        double sum=0;
+        float bg=cuda_image_stats(raw_source,(size_t)M*N*P,s->offset,
+                                  s->cuda_global_init ? &sum : NULL);
+        if(global_bg){
+            s->bg=bg;
+            s->bg_auto=0;
+            fprintf(s->log,"CUDA global background: %.9g (offset %.9g)\n",s->bg,s->offset);
+            if(s->verbosity>1) printf("CUDA global background: %.9g\n",s->bg);
+        }
+        if(s->cuda_global_init){
+            int q=s->borderQuality;
+            double volume=(double)expanded_dim(M,pM,q)*expanded_dim(N,pN,q)*expanded_dim(P,pP,q);
+            s->cuda_flat_value=(float)sum/(float)volume;
+            fprintf(s->log,"CUDA global flat start: %.9g\n",s->cuda_flat_value);
+        }
+        profile_host(s,&stamp,s->cuda_global_init?"global_stats":"global_background");
     }
 #endif
 
@@ -2317,8 +2349,7 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
 
     for(int tt = 0; tt < nTiles; tt++)
     {
-        // Temporal copy of the PSF that might be cropped to fit the tile
-        float * tpsf = fim_copy(psf, pM*pN*pP);
+        float *tpsf=NULL;
         int64_t tpM = pM, tpN = pN, tpP = pP;
 
         if(s->verbosity > 0)
@@ -2349,12 +2380,20 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
             free(tfname);
         }
 
-        fim_normalize_sum1(tpsf, tpM, tpN, tpP);
-
-        tpsf = psf_autocrop(tpsf, &tpM, &tpN, &tpP,
-                            tileM, tileN, tileP, s);
-
-        fim_normalize_sum1(tpsf, tpM, tpN, tpP);
+#ifdef DW_CUDA
+        // The CUDA SHB path reads but never modifies this shared kernel.
+        if(s->method==DW_METHOD_SHBCUDA && s->nIter!=0 &&
+           fits_global_psf(tileM,tileN,tileP,pM,pN,pP,s->borderQuality)){
+            tpsf=psf;
+            s->cuda_tile_psf=tpsf;
+        } else
+#endif
+        {
+            tpsf=fim_copy(psf,pM*pN*pP);
+            fim_normalize_sum1(tpsf,tpM,tpN,tpP);
+            tpsf=psf_autocrop(tpsf,&tpM,&tpN,&tpP,tileM,tileN,tileP,s);
+            fim_normalize_sum1(tpsf,tpM,tpN,tpP);
+        }
 
         if(s->offset > 0)
         {
@@ -2366,6 +2405,7 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
                                     s);
         fim_free(im_tile);
 #ifdef DW_CUDA
+        s->cuda_tile_psf=NULL;
         if(s->cuda_assembly){
             // Consume the padded iterate in place before the next tile
             // changes plans. Offset correction and clipping happen on CUDA.
@@ -2392,6 +2432,8 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
         // free(tpsf);
     }
 #ifdef DW_CUDA
+    s->cuda_global_init=0;
+    s->cuda_flat_value=0;
     if(global_bg){
         s->bg_auto=1;
         s->bg=saved_bg;
@@ -2875,9 +2917,9 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
     const size_t mib=1024*1024,available=gpu_free_bytes();
     // A free-memory query is not a reservation. Leave headroom for driver
     // allocations and other applications between planning and execution.
-    size_t budget=available-available*15/100;
+    size_t budget=dw_cuda_budget(available);
     int bq=s->borderQuality;
-    fprintf(s->log,"CUDA free %zu MiB, budget %zu MiB (15%% reserved)\n",
+    fprintf(s->log,"CUDA free %zu MiB, budget %zu MiB (7%% reserved)\n",
             available/mib,budget/mib);
     if(s->tiling_padding<0 || M>INT32_MAX || N>INT32_MAX){
         fprintf(stderr,"CUDA: invalid padding or image size\n");
@@ -2888,9 +2930,6 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
     const i64 longest=M>N ? M : N;
     const int joint=s->cuda_fft_auto && bq>0;
     if(joint) s->cuda_layout_budget=budget;
-    int feasible=0,best_tiles=0,best_side=0;
-    size_t best_peak=0;
-    double best_score=0;
     for(i64 parts=1;parts<=longest;parts++){
         i64 side=(longest+parts-1)/parts;
         if(parts>1 && (side<32 || side<=s->tiling_padding)) break;
@@ -2898,7 +2937,6 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
            s->iterdump || s->fulldump || s->input_image || !s->imFile ||
            !s->outFile || s->write_result_to_buffer || s->lookahead>0 ||
            s->zcrop>0 || s->auto_zcrop>0)){
-            if(feasible) break; // An untiled job may forbid the next layout.
             fprintf(stderr,"CUDA: whole volume exceeds budget and requested options require untiled processing.\n");
             exit(EXIT_FAILURE);
         }
@@ -2919,7 +2957,7 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
                 }
             if(seen) continue;
             i64 u=pM,v=pN,w=pP;
-            if(parts>1){
+            if(parts>1 && !fits_global_psf(m,n,P,u,v,w,bq)){
                 dw_opts quiet=*s;
                 quiet.verbosity=0;
                 float *copy=fim_copy(psf,u*v*w);
@@ -2949,27 +2987,19 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,const float *psf,
             fprintf(s->log,"CUDA rejected %d tile(s): over budget or unsupported FFT\n",tiles);
             continue;
         }
-        // One forward/inverse pair per convolution, two convolutions per
-        // update. Require a 10% win before paying for extra seams and I/O.
+        // Increasing divisions cannot decrease tile count. Stop at the
+        // first fit: FFT pair time ignores seams, overlap and host I/O.
         if(!timed) score=0;
         if(joint) fprintf(s->log,"CUDA joint trial: %d tile(s), %zu MiB peak, %.4f ms FFT/update%s\n",
                           tiles,(peak+mib-1)/mib,2*score,timed?"":" (untimed fallback)");
-        if(!feasible || (score>0 && (best_score==0 || score<0.90*best_score))){
-            best_tiles=tiles; best_side=(int)side; best_peak=peak; best_score=score;
-        }
-        // Bound planning overhead even when a large number of splits fit.
-        feasible++;
-        if(!joint || feasible==2) break;
-    }
-    if(feasible){
         char msg[256];
         snprintf(msg,sizeof msg,"CUDA auto: %zu MiB free, %zu MiB budget, %zu MiB estimated peak; %d tile(s), max side %d, padding %d\n",
-                 available/mib,budget/mib,(best_peak+mib-1)/mib,best_tiles,best_side,
-                 best_tiles==1 ? 0 : s->tiling_padding);
+                 available/mib,budget/mib,(peak+mib-1)/mib,tiles,(int)side,
+                 tiles==1 ? 0 : s->tiling_padding);
         fprintf(s->log,"%s",msg);
         if(s->verbosity>0) fprintf(stderr,"%s",msg);
         fflush(s->log);
-        return best_tiles==1 ? 0 : best_side;
+        return tiles==1 ? 0 : (int)side;
     }
     fprintf(stderr,"CUDA: no safe XY layout found with %zu MiB free. Free GPU memory or use --method shb.\n",available/mib);
     exit(EXIT_FAILURE);
@@ -2980,6 +3010,10 @@ int dw_run(dw_opts * s)
 {
     struct timespec tstart, tend;
     dw_gettime(&tstart);
+    // Resolve after backend selection so CPU/OpenCL keep their defaults.
+    int original_padding=s->tiling_padding;
+    if(s->method==DW_METHOD_SHBCUDA && !s->tilepad_set && s->tiling_padding==20)
+        s->tiling_padding=192;
     dcw_init_log(s);
     struct timespec profile_stamp;
     if(s->cuda_profile && s->method!=DW_METHOD_SHBCUDA)
@@ -3009,6 +3043,7 @@ int dw_run(dw_opts * s)
         if(fim_imread_size(s->imFile, &M, &N, &P))
         {
             printf("fim_imread_size failed to open %s\n", s->imFile);
+            s->tiling_padding=original_padding;
             return -1;
         } else {
             if(s->verbosity > 3)
@@ -3229,6 +3264,11 @@ int dw_run(dw_opts * s)
             dw_print_warning(stdout);
             printf("Flat-field correction can't be used in tiled mode\n");
         }
+        if(s->method==DW_METHOD_SHBCUDA && s->nIter!=0){
+            // Match untiled normalization exactly, once after the global crop.
+            fim_normalize_sum1(psf,pM,pN,pP);
+            fprintf(s->log,"CUDA global PSF: %" PRId64 "x%" PRId64 "x%" PRId64 "\n",pM,pN,pP);
+        }
         deconvolve_tiles(M, N, P,
                          psf, pM, pN, pP, // psf and size
                          s);// settings
@@ -3330,6 +3370,7 @@ int dw_run(dw_opts * s)
 
     ttags_free(&T);
 
+    s->tiling_padding=original_padding;
 #ifdef DW_CUDA
     s->tiling_maxSize=original_limit;
     s->cuda_layout_budget=0;

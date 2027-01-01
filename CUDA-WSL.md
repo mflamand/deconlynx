@@ -32,7 +32,7 @@ backend or change the FFT optimizer. CPU and OpenCL skip profiling.
 For example:
 
 ```bash
-deconlynx --gpu --cuda-profile --cuda-fft-auto --cuda-latest --iter 50 --bq 2 --tilepad 32 --float --out result.tif image.tif psf.tif
+deconlynx --gpu --cuda-profile --cuda-fft-auto --cuda-latest --iter 50 --bq 2 --float --out result.tif image.tif psf.tif
 ```
 
 In the output log, sum each `PROFILE host` phase in seconds across tiles.
@@ -202,13 +202,29 @@ An explicit `--bg` is used as supplied, with no offset added or minimum
 scan. Set `DW_DISABLE_CUDA_GLOBAL_BG=1` to recover the old per-tile
 estimate for comparison. CPU and OpenCL behavior is unchanged. Changing
 the background can change results; this does not eliminate differences
-due to tile boundaries, padding or PSF cropping.
+due to boundaries or padding.
+
+## Shared PSF and experimental global flat start
+
+CUDA SHB normalizes the full-image crop once and borrows that kernel
+across tiles. Layout and assembly preflight use the same support. A small
+BQ 0 or BQ 1 tile that cannot accommodate the kernel may still need a
+local crop. The GPU spectrum cache still checks grid and kernel identity.
+
+Set `DW_CUDA_GLOBAL_INIT=1` to compare the normal per-tile flat start
+against the offset-adjusted image sum divided by the untuned, full-image
+SHB work volume for the selected BQ. This opt-in experiment uses the
+same sequential pass as automatic background estimation, or a separate
+scan with explicit background. It does not change identity or low-pass
+starts, untiled runs, CPU or OpenCL. The first extrapolation clamps the
+seed to the background. Use `--cuda-profile` to see `PROFILE flat seed`
+and `first_input`. Unset the variable to restore local starts.
 
 ## GPU-resident tile assembly
 
 Tiled CUDA SHB tries to keep the output on the device. Before any tile is
 processed it checks the largest selected tile workspace, including cuFFT
-scratch, and keeps the normal 15% reserve. The accumulator and one XY
+scratch, and keeps the normal 7% reserve. The accumulator and one XY
 normalization plane require `4 * M * N * (P + 1)` additional bytes. This
 check does not select a smaller FFT or change the number of tiles to make
 the accumulator fit. For a 2304 x 2304 x 50 stack it adds 1,082,916,864 bytes.
@@ -264,11 +280,14 @@ each tile while keeping plan and PSF caching. Unset both for normal operation.
 
 Omit --tilesize for automatic planning. The planner queries cudaMemGetInfo and,
 when available on Linux/WSL, NVML for the same GPU UUID, takes the lower free
-memory reading and reserves 15%. It checks the unpartitioned job first, then
-balanced XY divisions, including edge halos, actual PSF cropping, SHB buffers
-and both cuFFT work areas. It tests each distinct shape before loading the
-full TIFF. The result is logged. --tilesize N overrides selection and
---tilesize 0 forces the full volume. --tilepad sets the overlap.
+memory reading and reserves 7%. It checks the whole volume first, then
+balanced XY divisions, including edge halos, PSF support, SHB buffers
+and shared cuFFT scratch. It stops at the first fitting layout, even if
+more tiles could use faster FFTs. This is a free-memory snapshot, not a
+reservation against other applications. --tilesize N overrides selection;
+--tilesize 0 forces the full volume. CUDA SHB defaults to 192 pixels of
+padding per internal tile side. --tilepad N overrides this. Untiled jobs
+have zero tile padding regardless of BQ or FFT tuning.
 
 Use --cuda-latest to save update N after --iter N. Without it the upstream
 SHB convention returns N-1. To validate N updates against the original CPU

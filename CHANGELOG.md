@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### CUDA accuracy-first planning
+
+- Reserve 7% of free VRAM and stop at the first fitting XY layout, starting
+  untiled. Default to 192 pixels of padding per internal side for CUDA SHB.
+- Reuse the globally cropped, normalized PSF on compatible tiles. Add
+  `DW_CUDA_GLOBAL_INIT=1` for controlled comparisons with a whole-image
+  flat start. Default initialization remains local to each tile.
+
 ### Tiled CUDA background
 
 - Estimate one background per image using the untiled SHB minimum and

@@ -2,6 +2,11 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+// Use the same headroom for layout, resident assembly and live FFT checks.
+static inline size_t dw_cuda_budget(size_t available)
+{
+    return available - available*7/100;
+}
 #ifdef __cplusplus
 extern "C" {
 #endif

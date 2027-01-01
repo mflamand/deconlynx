@@ -134,6 +134,10 @@ struct _dw_opts{
 
     int tiling_maxSize;
     int tiling_padding;
+    int tilepad_set; /* Explicit --tilepad, including zero, beats the CUDA default. */
+    const float *cuda_tile_psf; /* Borrowed for serial tiles, owned by dw_run. */
+    int cuda_global_init;
+    float cuda_flat_value;
     int cuda_latest;
     int cuda_profile;
     int cuda_fft_auto;

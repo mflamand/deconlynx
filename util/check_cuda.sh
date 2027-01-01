@@ -4,7 +4,7 @@ unset DW_DISABLE_PSF_CACHE DW_DISABLE_TILE_CACHE DW_DISABLE_WEIGHT_CACHE
 unset DW_DISABLE_CUDA DW_DISABLE_OPENCL DW_DISABLE_CUDA_PSF DW_DISABLE_CUDA_INIT
 unset DW_DISABLE_CUDA_CROP
 unset DW_DISABLE_CUDA_ASSEMBLY
-unset DW_DISABLE_CUDA_GLOBAL_BG
+unset DW_DISABLE_CUDA_GLOBAL_BG DW_CUDA_GLOBAL_INIT
 gpu=$(realpath "$1")
 cpu=$(realpath "${2:-$1}")
 tmp=$(mktemp -d)
@@ -88,6 +88,20 @@ args=(--iter 12 --float --threads 2 --verbose 0 --bq 1 --tilesize 40 --tilepad 5
 # post-offset value, independent of assembly strategy or tile order.
 vary=(--method shbcuda --iter 12 --float --threads 2 --verbose 0 --bq 1 --tilesize 40 --tilepad 5 varying.tif psf.tif)
 "$gpu" --out global.tif --offset 3 "${vary[@]}"
+grep -q '^tiling, padding: 5$' global.tif.log.txt
+test "$(grep -c '^CUDA global PSF:' global.tif.log.txt)" -eq 1
+if grep -q '^CUDA global flat start:' global.tif.log.txt; then exit 1; fi
+# A global start must not depend on whether background is explicit.
+DW_CUDA_GLOBAL_INIT=1 "$gpu" --out seed.tif --offset 3 "${vary[@]}"
+DW_CUDA_GLOBAL_INIT=1 "$gpu" --out seedfixed.tif --bg 3 --offset 3 "${vary[@]}"
+test "$(grep -c '^CUDA global flat start:' seed.tif.log.txt)" -eq 1
+./check seed.tif seedfixed.tif | grep -Fx 'relative L2: 0'
+# A constant image has a known flat start: sum(input+offset) / CPU FFT volume.
+DW_CUDA_GLOBAL_INIT=1 "$gpu" --method shbcuda --tilesize 40 --bq 2 --offset 3 --iter 2 --float --verbose 0 --threads 2 --out defaultpad.tif constant.tif psf.tif
+grep -q '^tiling, padding: 192$' defaultpad.tif.log.txt
+awk '/^CUDA global PSF:/ {split($4,d,"x"); v=(64+d[1])*(51+d[2])*(12+d[3])}
+     /^CUDA global flat start:/ {e=$5-13*65*52*13/v; if(e*e>1e-9) exit 1; n++}
+     END {if(n!=1) exit 1}' defaultpad.tif.log.txt
 test "$(grep -c '^CUDA global background: 3 (offset 3)' global.tif.log.txt)" -eq 1
 if grep -q '^Setting the background level' global.tif.log.txt; then exit 1; fi
 "$gpu" --out fixed.tif --offset 3 --bg 3 "${vary[@]}"
@@ -133,12 +147,12 @@ test "$(grep -c '^CUDA FFT trial:' tuned.tif.log.txt)" -ge 4
 # Explicit tiling must not enter layout search or change BQ1 depth.
 if grep -q '^CUDA joint trial:' tuned.tif.log.txt; then exit 1; fi
 awk '/^CUDA FFT trial:/ {split($4,d,"x"); if(d[3]!=17) exit 1}' tuned.tif.log.txt
-# Both whole and split layouts fit this fixture. Test decisions and reuse
-# rather than asserting a hardware-specific winning grid.
+# Both layouts fit. Never tune a split once the whole image fits.
 "$gpu" --method shbcuda --cuda-fft-auto --tilepad 5 --bq 2 --iter 12 --float --threads 2 --verbose 0 --out joint.tif image.tif psf.tif
-test "$(grep -c '^CUDA joint trial:' joint.tif.log.txt)" -eq 2
+test "$(grep -c '^CUDA joint trial:' joint.tif.log.txt)" -eq 1
 grep -q '^CUDA joint trial: 1 tile(s)' joint.tif.log.txt
-grep -q '^CUDA joint trial: 4 tile(s)' joint.tif.log.txt
+grep -q '^CUDA auto: .*; 1 tile(s), .*padding 0$' joint.tif.log.txt
+grep -q '^CUDA free .* (7% reserved)' joint.tif.log.txt
 test "$(grep -c '^CUDA FFT cache hit:' joint.tif.log.txt)" -eq "$(grep -c '^job:' joint.tif.log.txt)"
 ./check joint.tif joint.tif
 # Start a new process. A disk hit still checks current cuFFT workspace.

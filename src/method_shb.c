@@ -301,8 +301,14 @@ float * deconvolve_shb(float * restrict im,
     {
         // Keep the original double-accumulation and float rounding. Only
         // the scalar, not a padded host volume, is needed to seed CUDA.
-        flat_value = fim_sum(im, M*N*P)/wMNP;
+        flat_value = s->cuda_global_init ? s->cuda_flat_value : fim_sum(im, M*N*P)/wMNP;
 #ifdef DW_CUDA
+        // Extrapolation clamps the flat seed to the background on step 1.
+        // Report both so an identical result can be distinguished from
+        // a missed global-start override without changing the iterates.
+        if(s->method==DW_METHOD_SHBCUDA && s->cuda_profile)
+            fprintf(s->log,"PROFILE flat seed %.9g first_input %.9g\n",
+                    flat_value,fmaxf(flat_value,s->bg));
         device_flat = s->method == DW_METHOD_SHBCUDA &&
                       !getenv("DW_DISABLE_CUDA_INIT");
 #endif
@@ -354,7 +360,8 @@ float * deconvolve_shb(float * restrict im,
         // Normal CUDA output needs no padded host buffer.
         if(device_flat && (s->iterdump > 0 || s->tsv))
             x = fim_malloc(wMNP*sizeof(float));
-        fim_free(psf);
+        // The global tile kernel survives until all tiles have finished.
+        if(psf!=s->cuda_tile_psf) fim_free(psf);
         if(cK) fim_free(cK);
         cK = NULL;
     }

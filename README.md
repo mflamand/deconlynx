@@ -154,15 +154,18 @@ Add `--cuda-fft-auto` to a CUDA-enabled build, for example:
 deconlynx --gpu --cuda-fft-auto --cuda-latest --iter 50 --float --noplan --bq 1 --out tuned.tif image.tif psf.tif
 ```
 
-Without an explicit `--tilesize`, this option compares the first two
-feasible XY layouts, starting with the whole volume. For every distinct
-tile shape (including overlap and the locally cropped PSF), CUDA tests the
-original FFT grid and nearby padded sizes against the VRAM budget. It times
-one warm-up and three forward/inverse pairs per viable grid, then sums the
-best pair times across **all** tiles, counting repeated shapes each time.
-The finer layout must save more than 10% of estimated FFT time to win.
-This is a bounded search, not a guarantee of the shortest wall time:
-PSF setup, transfers, non-FFT kernels and disk I/O are not timed by the planner.
+Without an explicit `--tilesize`, CUDA SHB tries the **whole image first**
+and stops at the first balanced XY layout that fits. A square image uses
+one, then four, then nine tiles as needed. A faster predicted FFT for nine
+tiles cannot displace a fitting four-tile layout. This prioritizes fewer
+seams over predicted FFT throughput. A single volume has no tile overlap;
+boundary extension and optional FFT tuning still apply.
+
+Split images use **192 pixels per side** at internal XY boundaries by
+default. Override with `--tilepad N`, including zero. CUDA tiles reuse
+the normalized, globally cropped PSF when the transform can represent it.
+With `--cuda-fft-auto`, each distinct shape is tested on the original grid
+and nearby VRAM-safe grids. The logged FFT cost includes repeated shapes.
 
 CUDA SHB uses the GPU for PSF padding, centering and the forward cuFFT
 even without `--cuda-fft-auto`. To compare with the earlier CPU FFTW
@@ -176,7 +179,7 @@ three dimensions. Extra volume is capped at 20% per grid. The forward
 and inverse cuFFT plans run serially and
 share one workspace sized for the larger requirement, both in trials and
 in reconstruction. Automatic sizing counts this buffer once and reserves
-15% of free VRAM. Look for `CUDA joint trial:` to compare layouts and
+7% of free VRAM. Look for `CUDA joint trial:` for the fitting layout and
 `CUDA auto:` for the final choice. The log lists trial times, dimensions,
 estimated peak memory and cache hits. The fastest FFT pair need not give
 the fastest whole job, especially for short runs.
@@ -188,7 +191,7 @@ measured pair time for each tile shape. The key includes the GPU UUID,
 cuFFT and CUDA driver API versions, source dimensions, tile padding,
 boundary quality, tile dimensions and minimum FFT dimensions (including
 effective PSF support). Cached decisions are not cuFFT plans or images.
-The planner still compares layouts, checks current free memory and queries
+The planner still checks each candidate layout against free memory and queries
 the winning grid's workspace. It retunes if that grid no longer fits or
 a previously budget-rejected candidate becomes eligible. Look for
 `CUDA FFT disk hit:` in the log.

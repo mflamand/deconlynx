@@ -27,6 +27,7 @@ static void generate(const char *path,int w,int h,int d,int psf)
                 // Only the last tile sees this minimum. A first-tile or
                 // first-plane estimate cannot match the whole-image result.
                 if(psf<0 && x==w-1 && y==h-1 && z==d-1) row[x]=0.f;
+                if(psf==-2) row[x]=10.f; // Analytic whole-volume flat start.
                 // Equal maxima in separate CUDA blocks exercise the first-index
                 // tie break. Neither peak lies at the geometric centre.
                 if(psf==2 && ((x==3 && y==2 && z==2) ||
@@ -45,6 +46,7 @@ int main(int argc,char **argv)
         // off-center feature make a mistaken adjoint or boundary shift visible.
         generate("image.tif",65,52,13,0);
         generate("varying.tif",65,52,13,-1);
+        generate("constant.tif",65,52,13,-2);
         generate("psf.tif",11,9,7,1);
         generate("tied.tif",11,9,7,2);
         return 0;

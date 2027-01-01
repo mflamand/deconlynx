@@ -523,7 +523,7 @@ size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
         fprintf(log,"CUDA FFT %s: %dx%dx%d -> %dx%dx%d (%zu MiB estimated peak)\n",
                 reason,base.x,base.y,base.z,d.x,d.y,d.z,(bytes+1048575)>>20);
     };
-    auto budget=[](){size_t free=gpu_free_bytes(); return free-free*15/100;};
+    auto budget=[](){return dw_cuda_budget(gpu_free_bytes());};
     for(auto &e:(*cache)->entries){
         if(e.device!=device || e.bq!=bq || !(e.input==input) || !(e.base==base)) continue;
         if(timing && e.bytes<=cap){
