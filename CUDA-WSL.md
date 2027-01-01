@@ -28,6 +28,32 @@ bash util/check_cuda.sh ~/dw-build-cuda/deconlynx
 ~/dw-build-cuda/deconlynx --method shbcuda --iter 20 --float --out result.tif image.tif psf.tif
 ```
 
+## CUDA buffer ownership on cpp-core
+
+[`GpuBuffer<T>`](src/gpu_buffer.hpp) owns a single typed device allocation.
+It is move-only, exposes element and byte counts, and reports CUDA status
+without throwing. Allocate only on an empty owner; use `reset()` to release
+early. Keep the allocating device current through destruction. The buffer
+does not pool memory or implicitly grow an allocation.
+
+The host tile owns the image, both estimates, optional separate real work,
+FFT spectrum, error scalar and boundary-weight storage. Kernels receive a
+non-owning view: swapping estimates or aliasing real and complex work does
+not transfer ownership. Dense PSF storage belongs to the plan. Temporary
+FFT sizing buffers are local to each trial. cuFFT handles and their shared
+scratch area still use the existing plan lifecycle.
+
+Run the independent ownership test from the repository root on a CUDA GPU:
+
+```bash
+nvcc -std=c++17 -arch=native util/check_gpu_buffer.cu -o /tmp/check_gpu_buffer
+/tmp/check_gpu_buffer
+compute-sanitizer --tool memcheck --leak-check full /tmp/check_gpu_buffer
+```
+
+The test resets its own CUDA context on exit. Run `util/check_cuda.sh`
+separately for reconstruction, tile reuse and storage-mode comparisons.
+
 ## Profiling CUDA runs
 
 Add `--cuda-profile` to an existing CUDA command. It does not select a
