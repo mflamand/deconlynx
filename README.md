@@ -53,6 +53,39 @@ The C command-line interface calls a small C++ module through
 that the mixed-language executable links and reports the existing upstream
 attribution. The numerical backends have not been ported to C++20.
 
+## CUDA resource ownership
+
+On `cpp-core`, the CUDA backend uses C++17 RAII (Resource Acquisition Is
+Initialization). Each device allocation or cuFFT handle has one host-side
+owner that releases it on destruction. The [C interface](src/shb_cuda.h)
+uses opaque handles. Kernels receive non-owning views, not the C++ owners.
+CPU and OpenCL runs bypass these classes.
+
+| Owner | Resource and lifetime |
+| --- | --- |
+| [`GpuBuffer<T>`](src/gpu_buffer.hpp) | Owns one typed device allocation. Moving transfers ownership without copying device data. `data()` borrows the pointer; `reset()` releases it early. |
+| [`CufftPlan`](src/cufft_plan.hpp) | Owns one move-only cuFFT handle. Reconstruction plans borrow scratch from the workspace. Callers of `get()` must not destroy the handle. |
+| [`GpuWorkspace`](src/shb_cuda.cu) | Owns the forward and inverse plans, one shared scratch allocation and at most one `GpuTile`. The tile owns the image, both SHB estimates, work buffers, boundary weights and error scalar. |
+| [`GpuAssembly`](src/gpu_assembly.hpp) | Owns the output volume and one XY plane of blending weights in a single allocation. It survives workspace changes until the image is written or discarded. If it cannot fit, assembly falls back to disk before the first tile. |
+| [`CompressedPsf`](src/psf_spectrum.cuh) | Owns the tile's lossless PSF index and bitstream as a move-only pair. A rejected packing trial frees temporary storage and leaves the dense input intact. Kernels borrow a read-only view. |
+
+### Reuse and cleanup
+
+- **FFT plans and scratch:** A matching GPU and padded FFT grid allow reuse.
+  The transforms run serially, so scratch is sized to the larger requirement,
+  not their sum. Both plans must be destroyed before scratch is released.
+- **Tile buffers:** Reuse also requires matching unpadded dimensions, work
+  layout and weight format. Swapping estimate pointers or
+  [sharing real and complex work storage](#adaptive-cuda-work-buffer) does
+  not transfer ownership. This aliasing is separate from cuFFT scratch sharing.
+- **PSF and weights:** The dense PSF belongs to `dw_gpu_plans`, alongside
+  the workspace. The compressed alternative belongs to the tile. Reusing
+  boundary weights requires a matching PSF as well as compatible buffers.
+
+Keep the allocating GPU current during cleanup. See the
+[ownership tests and Compute Sanitizer commands](CUDA-WSL.md#cuda-buffer-ownership-on-cpp-core)
+and the [CUDA regression suite](util/check_cuda.sh) for validation.
+
 ## Native Windows build with LLVM 23
 
 The tested Windows x64 build uses LLVM 23.1.7. The
