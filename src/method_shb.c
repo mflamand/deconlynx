@@ -1,4 +1,5 @@
 #include "method_shb.h"
+#include "shb_host.h"
 #include "dw_util.h"
 
 
@@ -71,19 +72,22 @@ static float iter_shb(dw_fft * ff,
             x[cc] *= pk[cc];
         }
     }
-    fim_free(pk);
+    // The caller's previous-estimate owner retains pk until it takes x.
     here();
     xp[0] = x;
     return error;
 }
 
 
-float * deconvolve_shb(float * restrict im,
+float * dw_shb_run(float * restrict im,
                        const int64_t M, const int64_t N, const int64_t P,
                        float * restrict psf,
                        const int64_t pM, const int64_t pN, const int64_t pP,
-                       dw_opts * s)
+                       dw_opts * s, dw_shb_volumes *host)
 {
+    /* Validate external sizes before computing expanded dimensions. */
+    const size_t input_count=dw_host_count(M,N,P);
+    dw_host_count(pM,pN,pP);
 
     if(s->verbosity > 3)
     {
@@ -94,7 +98,6 @@ float * deconvolve_shb(float * restrict im,
         printf("psf will be freed\n");
     }
 
-    ftif_t * ftif = fim_tiff_new(s->log, s->verbosity);
 
     if(s->verbosity > 1)
     {
@@ -105,10 +108,11 @@ float * deconvolve_shb(float * restrict im,
     if(s->nIter == 0)
     {
         fim_free(psf);
-        return fim_copy(im, M*N*P);
+        return fim_copy(im, input_count);
     }
 
 
+    ftif_t * ftif = fim_tiff_new(s->log, s->verbosity);
     if(s->bg_auto)
     {
         s->bg = shb_auto_background(fim_min(im, M*N*P));
@@ -172,7 +176,7 @@ float * deconvolve_shb(float * restrict im,
     }
 #endif
     /* Total number of pixels */
-    size_t wMNP = wM*wN*wP;
+    const size_t wMNP = dw_host_count(wM,wN,wP);
 
     if(s->verbosity > 0)
     {
@@ -214,7 +218,7 @@ float * deconvolve_shb(float * restrict im,
         ff = dw_fft_new(s->nThreads_FFT, s->verbosity, s->log, wM, wN, wP, s->fftw3_planning);
         dw_gettime(&planned);
         // cK : "full size" fft of the PSF
-        float * Z = fim_malloc(wMNP*sizeof(float));
+        float * Z = dw_host_alloc(host->scratch,wM,wN,wP);
         memset(Z, 0, wMNP*sizeof(float));
         /* Insert the psf into the bigger Z */
         fim_insert(Z, wM, wN, wP,
@@ -240,7 +244,8 @@ float * deconvolve_shb(float * restrict im,
         }
 
         dw_gettime(&prepared);
-        cK = fft_and_free(ff, Z, wM, wN, wP);
+        /* In-place FFT may realloc, out-of-place FFT frees the input. */
+        cK = fft_and_free(ff, dw_host_release(host->scratch), wM, wN, wP);
         dw_gettime(&transformed);
         if(s->method == DW_METHOD_SHBCUDA)
             fprintf(s->log,"PSF miss: plan %.6f prep %.6f FFT %.6f s\n",
@@ -276,7 +281,7 @@ float * deconvolve_shb(float * restrict im,
                 P1[kk] = 0;
             }
         }
-        W = P1;
+        W = dw_host_take(host->weights,P1,wM,wN,wP);
         if(0){
         printf("\n\nTesting\n\n");
         for(size_t kk = 0; kk<wMNP; kk++)
@@ -322,30 +327,28 @@ float * deconvolve_shb(float * restrict im,
 #endif
         if(!device_flat)
         {
-            x = fim_constant(wMNP, flat_value);
-            xp = fim_copy(x, wMNP);
+            x = dw_host_take(host->current,fim_constant(wMNP,flat_value),wM,wN,wP);
         }
     }
 
     if(s->start_condition == DW_START_IDENTITY)
     {
-        x = fim_malloc(wMNP*sizeof(float));
+        x = dw_host_alloc(host->current,wM,wN,wP);
         fim_insert(x, wM, wN, wP,
                    im, M, N, P);
-        xp = fim_copy(x, wMNP);
     }
 
     if(s->start_condition == DW_START_LP)
     {
-        x = fim_malloc(wMNP*sizeof(float));
-        float * im_lp = fim_copy(im, M*N*P);
+        x = dw_host_alloc(host->current,wM,wN,wP);
+        float * im_lp = dw_host_take(host->scratch,fim_copy(im,input_count),M,N,P);
         fim_gsmooth(im_lp, M, N, P, 8);
         fim_insert(x, wM, wN, wP,
                    im_lp, M, N, P);
-        xp = fim_copy(x, wMNP);
-        fim_free(im_lp);
+        dw_host_reset(host->scratch);
     }
 
+    if(x) xp = dw_host_take(host->previous,fim_copy(x,wMNP),wM,wN,wP);
 
     if(!device_flat && (x == NULL || xp == NULL))
     {
@@ -367,7 +370,7 @@ float * deconvolve_shb(float * restrict im,
         // Diagnostics read back the current estimate during iteration.
         // Normal CUDA output needs no padded host buffer.
         if(device_flat && (s->iterdump > 0 || s->tsv))
-            x = fim_malloc(wMNP*sizeof(float));
+            x = dw_host_alloc(host->current,wM,wN,wP);
         // The global tile kernel survives until all tiles have finished.
         if(psf!=s->cuda_tile_psf) fim_free(psf);
         if(cK) fim_free(cK);
@@ -383,7 +386,8 @@ float * deconvolve_shb(float * restrict im,
 #ifdef DW_CUDA
                 if(gpu) gpu_read(gpu,x,0);
 #endif
-                float * temp = fim_subregion(x, wM, wN, wP, M, N, P);
+                float * temp = dw_host_take(host->scratch,
+                    fim_subregion(x,wM,wN,wP,M,N,P),M,N,P);
                 if(s->offset > 0)
                 {
                     fim_add_scalar(temp, M*N*P, -s->offset);
@@ -398,12 +402,11 @@ float * deconvolve_shb(float * restrict im,
                     fim_tiff_write(ftif, outname, temp, NULL, M, N, P);
                 }
                 free(outname);
-                fim_free(temp);
+                dw_host_reset(host->scratch);
             }
         }
 
-        //float * p = fim_copy(x, wMNP);
-        float * p = xp; /* We don't need xp more */
+        float * p = xp; /* Borrow the previous image for extrapolation. */
 
         /* Eq. 10 in SHB paper */
         double alpha = ((float) it->iter-1.0)/((float) it->iter+2.0);
@@ -436,8 +439,9 @@ float * deconvolve_shb(float * restrict im,
 
         putdot(s);
 
+        float *next = NULL;
         double err = iter_shb(ff,
-            &xp, // xp is updated to the next guess
+            &next,
             im,
             cK, // FFT of PSF
             p, // Current guess
@@ -446,17 +450,10 @@ float * deconvolve_shb(float * restrict im,
             wM, wN, wP, // Expanded size
             M, N, P, // Original size
             s);
-        here();
-	//        free(p); // free'ed in iter_shb
-        here();
+        /* Take the FFT result only after iter_shb has finished reading p. */
+        dw_host_take(host->previous,next,wM,wN,wP);
+        dw_shb_swap(host,&x,&xp);
         dw_iterator_set_error(it, err);
-        if(1){
-            /* Swap so that the current is named x */
-            float * t = x;
-            x = xp;
-            xp = t;
-        }
-        //free(p);
         /* Enforce a priori information about the lowest possible value */
         if(s->positivity)
         {
@@ -493,14 +490,14 @@ float * deconvolve_shb(float * restrict im,
         }
         else if(s->fulldump || getenv("DW_DISABLE_CUDA_CROP"))
         {
-            if(!x) x = fim_malloc(wMNP*sizeof(float));
+            if(!x) x = dw_host_alloc(host->current,wM,wN,wP);
             gpu_read(gpu,x,!s->cuda_latest);
             fprintf(s->log,"CUDA final readback: padded %zu bytes\n",wMNP*sizeof(float));
         }
         else
         {
-            size_t bytes = (size_t)M*N*P*sizeof(float);
-            out = fim_malloc(bytes);
+            size_t bytes = input_count*sizeof(float);
+            out = dw_host_alloc(host->scratch,M,N,P);
             gpu_read_cropped(gpu,out,!s->cuda_latest);
             fprintf(s->log,"CUDA final readback: cropped %zu bytes\n",bytes);
         }
@@ -511,24 +508,17 @@ float * deconvolve_shb(float * restrict im,
     // Only the CPU path swaps host iterates. CUDA selected the result above.
     if(s->method != DW_METHOD_SHBCUDA && (!s->auto_gpu || !s->cuda_latest))
     {
-        float * t = x;
-        x = xp;
-        xp = t;
+        dw_shb_swap(host,&x,&xp);
     }
 
-    if(xp != NULL)
-    {
-        fim_free(xp);
-    }
+    /* Drop large unused images before allocating the final crop. */
+    dw_host_reset(host->previous);
 
     if(s->verbosity > 0) {
         printf("\n");
     }
 
-    if(W != NULL)
-    {
-        fim_free(W); /* Allocated as P1 */
-    }
+    dw_host_reset(host->weights);
     if(cK) fim_free(cK);
 
     if(s->fulldump)
@@ -537,15 +527,12 @@ float * deconvolve_shb(float * restrict im,
         fim_tiff_write(ftif, "fulldump.tif", x, NULL, wM, wN, wP);
     }
 
-    if(!out && !s->cuda_assembly) out = fim_subregion(x, wM, wN, wP, M, N, P);
-
-    if(x != NULL)
-    {
-        fim_free(x);
-    }
+    if(!out && !s->cuda_assembly)
+        dw_host_take(host->scratch,fim_subregion(x,wM,wN,wP,M,N,P),M,N,P);
 
     if(ff) dw_fft_destroy(ff);
     ff = NULL;
     fim_tiff_destroy(ftif);
-    return out;
+    /* Return the FIM allocation to C, or NULL for a GPU-resident tile. */
+    return dw_host_release(host->scratch);
 }

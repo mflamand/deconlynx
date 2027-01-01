@@ -43,22 +43,8 @@ typedef struct{
     size_t P;
 } fimo;
 
-/* Alignment of fim_malloc and fim_realloc, in bytes */
-
-#define FIM_ALIGNMENT 64UL
-// #define FIM_ALIGNMENT 4096UL // page size
-
-/* __attribute__((__aligned__(x))) will only allow values up to 4096 */
-
-/** @brief Aligned allocations
- *
- * Use for images only, not for fimo etc.
- * make sure to deallocate with fim_free.
- *
- * Calls exit if the allocation fails.
- * The memory is initialized to 0 and aligned according to FIM_ALIGNMENT
- */
-void * __attribute__((__aligned__(FIM_ALIGNMENT))) fim_malloc(size_t n);
+/* Image allocations must be paired with fim_free, especially on Windows. */
+#include "fim_memory.h"
 
 /** @brief Resize p, keeping the same alignment as fim_malloc
  *
@@ -66,13 +52,6 @@ void * __attribute__((__aligned__(FIM_ALIGNMENT))) fim_malloc(size_t n);
  * two allocation and two memcpy.
  */
 void * __attribute__((__aligned__(FIM_ALIGNMENT))) fim_realloc(void * p, size_t n);
-
-/** @brief Free an object allocated with fim_malloc (or fim_realloc)
- *
- * Note: This really has to be used, otherwhise the program will not work
- *       under windows.
- */
-void fim_free(void * p);
 
 /** @brief Delete/free a fimo object.
  *

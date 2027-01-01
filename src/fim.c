@@ -103,6 +103,11 @@ void * fim_malloc(size_t nbytes)
 {
 #ifdef WINDOWS
     void * p = _aligned_malloc(nbytes, FIM_ALIGNMENT);
+    /* Match the POSIX failure policy before touching a failed allocation. */
+    if(!p){
+        fprintf(stderr,"fim_malloc: unable to allocate %zu bytes\n",nbytes);
+        exit(EXIT_FAILURE);
+    }
     memset(p, 0, nbytes);
     return p;
 #else

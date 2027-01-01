@@ -120,6 +120,41 @@ nvcc -std=c++17 -arch=native -x cu util/check_volume.cpp -o /tmp/check_volume_cu
 compute-sanitizer --tool memcheck --leak-check full /tmp/check_volume_cuda
 ```
 
+### CPU image ownership
+
+[`HostVolume<T>`](src/host_volume.hpp) owns a contiguous CPU image and
+returns a borrowed `VolumeView<T>` through `view()`. Moving the owner moves
+the pointer and shape, not the voxels. The allocator is the same 64-byte
+aligned `fim_malloc` / `fim_free` pair used by the C image routines.
+
+- `allocate(shape)` rejects empty or overflowing shapes and occupied owners.
+  Actual allocation failure follows the existing fatal FIM error policy.
+- `take_fim(pointer, shape)` accepts only a uniquely owned, full FIM
+  allocation. It clears the source pointer on success. Never pass a crop,
+  a borrowed input, or memory from `new[]`, `fftwf_malloc` or CUDA.
+- `reset()` frees storage early. `release()` transfers responsibility to
+  the caller, for example when an FFT consumes or reallocates its input.
+
+The [SHB host bridge](src/shb_host.cpp) keeps the `deconvolve_shb` C entry
+point. Each call owns the current and previous estimates, CPU boundary
+weights and a temporary image. The [C iteration loop](src/method_shb.c)
+borrows pointers and swaps the owners' roles after each CPU update. The
+result passes back to C for `fim_free`; a GPU-resident tile returns no host
+image. FFT spectra and the caller's input are not owned by these slots.
+
+On Linux/WSL with the build dependencies installed, compare two builds on
+synthetic stacks and test the allocator independently from the repository root:
+
+```bash
+bash util/check_host_shb.sh /path/to/previous/deconlynx /path/to/new/deconlynx
+cc -std=gnu17 -O1 -DNDEBUG -DUNIX -fopenmp -ffunction-sections -fdata-sections \
+  -fsanitize=address,undefined -Isrc/kdtree/include -Isrc/trafo/src \
+  -c src/fim.c -o /tmp/deconlynx-fim-test.o
+c++ -std=c++20 -O1 -fsanitize=address,undefined util/check_host_volume.cpp \
+  /tmp/deconlynx-fim-test.o -Wl,--gc-sections -lfftw3f -fopenmp -o /tmp/check_host
+/tmp/check_host
+```
+
 ## Native Windows build with LLVM 23
 
 The tested Windows x64 build uses LLVM 23.1.7. The

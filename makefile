@@ -397,6 +397,7 @@ fim_tiff.o \
 dw.o \
 deconwolf_cli.o \
 cli_identity.o \
+shb_host.o \
 dw_maxproj.o \
 dw_util.o \
 method_identity.o \
@@ -442,6 +443,9 @@ $(dwbw): $(dwbw_OBJECTS)
 
 %.o: $(SRCDIR)%.c
 	$(CC) $(CFLAGS) -c $<
+
+shb_host.o: $(SRCDIR)shb_host.cpp $(SRCDIR)shb_host.h $(SRCDIR)host_volume.hpp $(SRCDIR)volume.hpp $(SRCDIR)fim_memory.h
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 cli_identity.o: $(SRCDIR)cli_identity.cpp $(SRCDIR)cli_identity.h $(SRCDIR)dw_version.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
