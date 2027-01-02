@@ -1463,7 +1463,8 @@ void benchmark_write(dw_opts * s, int iter, double fMSE,
             }
         }
     }
-    free(x);
+    // fim_subregion uses the aligned FIM allocator on Windows.
+    fim_free(x);
     struct timespec tnow;
     dw_gettime(&tnow);
     double time = clockdiff(&tnow, &s->tstart);

@@ -117,12 +117,19 @@ float iter_shb_cl2(fimcl_t ** _xp_gpu, // Output, f_(t+1)
 
     here();
 
-    /* We spend 30% of the time here!  Bad enough to be called a
-     * BUG. At least it needs to be improved. In worst case we can
-     * skip calculating it at ever step!
-     */
-    float error = fimcl_error_idiv(gy, im_gpu);
-    //float error = 0;
+    // The device reduction implements I-divergence only. Never label its
+    // value as MSE or use it to stop an MSE run. Read back only on opt-in.
+    float error;
+    if(s->metric==DW_METRIC_MSE) {
+        float *prediction=fimcl_download(gy);
+        float *observed=fimcl_download(im_gpu);
+        error=getError(prediction,observed,im_gpu->M,im_gpu->N,im_gpu->P,
+                       gy->M,gy->N,gy->P,s->metric);
+        fim_free(observed);
+        fim_free(prediction);
+    } else {
+        error=fimcl_error_idiv(gy,im_gpu);
+    }
 
     putdot(s);
     here();
@@ -156,7 +163,7 @@ float iter_shb_cl2(fimcl_t ** _xp_gpu, // Output, f_(t+1)
     }
 
     // gx[kk] < s->bg ? gx[kk] = s->bg : 0;
-    fimcl_positivity(gx, s->bg);
+    if(s->positivity) fimcl_positivity(gx, s->bg);
 
     _xp_gpu[0] = gx;
     return error;
