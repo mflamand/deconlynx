@@ -76,6 +76,7 @@ using deconlynx::FftCandidate;
 using deconlynx::FftPlanner;
 using deconlynx::FftPlanCache;
 using deconlynx::TilePlan;
+using deconlynx::ExecutionPlan;
 using WeightPlan=GpuMemoryPlan::Weights;
 using Budget=GpuMemoryPlan::Budget;
 static_assert(sizeof(unsigned)==WeightPlan::word && sizeof(float)==WeightPlan::word);
@@ -437,8 +438,7 @@ dw_assembly *gpu_plan_assembly(int64_t m,int64_t n,int64_t p,size_t limit,
                                size_t peak,size_t *job_cap,FILE *log)
 {
     const auto budget=Budget{limit}.capped(*job_cap?*job_cap:SIZE_MAX);
-    const auto assembly=GpuMemoryPlan::Assembly{m,n,p}.bytes();
-    auto acc=budget.fits(peak,assembly)?
+    auto acc=TilePlan::resident(budget,peak,{m,n,p})?
         gpu_assembly_new(m,n,p,budget.remaining(peak),log):nullptr;
     const auto resident=acc?acc->accumulator.bytes():0;
     if(acc) *job_cap=budget.remaining(resident);
@@ -983,6 +983,32 @@ static void transform_psf(dw_gpu &g,dw_psf_key key,cufftComplex *out)
     FFT(cufftExecR2C(g.forward,g.work,out));
     // Include completed FFT work in the per-miss setup measurement.
     CUDA(cudaStreamSynchronize(0));
+}
+
+// Keep the existing grid and cache APIs for preflight. Publish a single
+// checked decision to the C execution loop only after the live fit succeeds.
+int gpu_plan_execution(dw_execution_plan *out,dw_fft_choices **cache,dw_gpu_plans **slot,
+                       int64_t m,int64_t n,int64_t p,int bq,int tune,size_t cap,
+                       int tiles,int overlap,int resident,FILE *log)
+{
+    const auto input=grid::from(m,n,p),base=grid::from(out->a,out->b,out->c);
+    if(!FftLayout{input,base}.valid()) return 0;
+    auto a=out->a,b=out->b,c=out->c;
+    int layout=0;
+    const size_t need=tune && bq>0?
+        gpu_choose_grid(cache,slot,m,n,p,&a,&b,&c,bq,cap,nullptr,log,&layout):
+        gpu_fixed_grid(slot,m,n,p,a,b,c,bq>0,cap,&layout);
+    using Output=ExecutionPlan::Output;
+    const auto target=resident?Output::resident:tiles>1?Output::disk:Output::direct;
+    const ExecutionPlan plan{input,base,{grid::from(a,b,c),bool(layout&shared_bit),need},
+        {cap},bq,tiles,overlap,bool(layout&packed_bit),bool(gpu_has_spectrum(*slot)),target};
+    if(!plan.valid()) return 0;
+    *out={a,b,c,int(bq>0),plan.layout()};
+    if(log) fprintf(log,"CUDA execution: %dx%dx%d tiles %d overlap %d output %s bytes %zu work %s weights %s PSF %s\n",
+        plan.fft.grid.x,plan.fft.grid.y,plan.fft.grid.z,tiles,overlap,
+        resident?"resident":tiles>1?"disk":"direct",need,work_name(plan.fft.shared),
+        !bq?"off":plan.packed_weights?"packed":"dense",plan.compressed_psf?"packed":"dense");
+    return 1;
 }
 
 // Set both estimates in one pass, including the padded region. The first

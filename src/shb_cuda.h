@@ -26,6 +26,11 @@ void gpu_assembly_finish(dw_assembly *,const char *);
 void gpu_assembly_discard(dw_assembly **);
 typedef struct dw_fft_choices dw_fft_choices;
 void gpu_free_choices(dw_fft_choices **);
+/* Value returned to the C loop after FFT, budget and tile validation.
+ * Only dimensions and storage flags cross this boundary, never owners. */
+typedef struct { int64_t a,b,c; int weighted,layout; } dw_execution_plan;
+int gpu_plan_execution(dw_execution_plan *,dw_fft_choices **,dw_gpu_plans **,
+                       int64_t,int64_t,int64_t,int,int,size_t,int,int,int,FILE *);
 void gpu_fft_image(dw_fft_choices **,int64_t,int64_t,int64_t,int);
 /* With a non-null timing result, preflight a shape against a layout budget.
  * Otherwise apply its cached choice at execution, checking live memory. */

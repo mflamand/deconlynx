@@ -379,6 +379,7 @@ dw_opts * dw_opts_new(void)
     s->cuda_latest = 0;
     s->cuda_profile = 0;
     s->cuda_assembly = NULL;
+    s->cuda_tile_count = 0;
     s->method = DW_METHOD_SHB;
     s->fun = deconvolve_shb;
     s->iterdump = 0;
@@ -2284,6 +2285,7 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
 #ifdef DW_CUDA
     if(s->method==DW_METHOD_SHBCUDA){
         s->cuda_assembly=try_assembly(s,T,psf,pM,pN,pP);
+        s->cuda_tile_count=T->nTiles;
         fprintf(s->log,"CUDA tile assembly: %s\n",s->cuda_assembly?"resident":"disk");
     }
 #endif
@@ -2450,6 +2452,7 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
         profile_host(s,&stamp,"assembly_flush");
     }
 #endif
+    s->cuda_tile_count=0;
     tiling_free(T);
     profile_host(s,&stamp,NULL);
     free(T);

@@ -47,6 +47,7 @@ wide=(--method shbcuda --cuda-latest --iter 3 --float --threads 2 --verbose 0 --
 DW_CUDA_PSF_SPECTRUM=packed "$gpu" --out spectrum.tif "${wide[@]}"
 grep -q '^CUDA PSF spectrum: packed ' spectrum.tif.log.txt
 check_weight_bytes spectrum.tif.log.txt
+grep -q '^CUDA execution: .* tiles 1 overlap 0 output direct .* work shared weights packed PSF packed$' spectrum.tif.log.txt
 # The encoded size includes its index and guard. The base already contains
 # scratch and the working spectrum, so neither may be added a second time.
 awk '/^CUDA spectrum selection: .* fit$/ {psf=$6; weights=$8; total=$10; cap=$12}
@@ -184,6 +185,7 @@ test "$(grep -c 'boundary weights: CUDA' tiled_gpu.tif.log.txt)" -eq 4
 test "$(grep -c 'PSF cache: hit' tiled_gpu.tif.log.txt)" -eq 2
 test "$(grep -c '^SHB initialization: CUDA flat' tiled_gpu.tif.log.txt)" -eq 4
 grep -q '^CUDA tile assembly: resident' tiled_gpu.tif.log.txt
+test "$(grep -c '^CUDA execution: .* tiles 4 overlap .* output resident ' tiled_gpu.tif.log.txt)" -eq 4
 # One image accumulator survives the multiple FFT grids checked above.
 test "$(grep -c '^CUDA assembly allocation:' tiled_gpu.tif.log.txt)" -eq 1
 # The allocation log reports actual bytes; the global plan must include
@@ -197,6 +199,7 @@ awk '/^CUDA assembly allocation:/ {allocated=$4}
 test "$(grep -c '^CUDA final readback: resident tile' tiled_gpu.tif.log.txt)" -eq 4
 DW_DISABLE_CUDA_ASSEMBLY=1 "$gpu" --method shbcuda --out disk.tif "${args[@]}"
 grep -q '^CUDA tile assembly: disk' disk.tif.log.txt
+test "$(grep -c '^CUDA execution: .* tiles 4 overlap .* output disk ' disk.tif.log.txt)" -eq 4
 if grep -q '^CUDA assembly allocation:' disk.tif.log.txt; then exit 1; fi
 test "$(grep -c '^CUDA final readback: cropped ' disk.tif.log.txt)" -eq 4
 ./check disk.tif tiled_gpu.tif | grep -Fx 'relative L2: 0'
@@ -220,6 +223,7 @@ awk '/^CUDA FFT trial:/ {split($4,d,"x"); if(d[3]!=17) exit 1}' tuned.tif.log.tx
 "$gpu" --method shbcuda --cuda-fft-auto --tilepad 5 --bq 2 --iter 12 --float --threads 2 --verbose 0 --out joint.tif image.tif psf.tif
 test "$(grep -c '^CUDA joint trial:' joint.tif.log.txt)" -eq 1
 grep -q '^CUDA joint trial: 1 tile(s)' joint.tif.log.txt
+grep -q '^CUDA execution: .* tiles 1 overlap 0 output direct ' joint.tif.log.txt
 grep -q '^CUDA auto: .*; 1 tile(s), .*padding 0$' joint.tif.log.txt
 grep -q '^CUDA free .* (7% reserved)' joint.tif.log.txt
 test "$(grep -c '^CUDA FFT cache hit:' joint.tif.log.txt)" -eq "$(grep -c '^job:' joint.tif.log.txt)"
@@ -283,6 +287,7 @@ for q in 0 2; do
     ./check "alias$q.tif" "packed$q.tif" | grep -Fx 'relative L2: 0'
     if [ "$q" = 0 ]; then
         if grep -q '^CUDA weights:' packed0.tif.log.txt; then exit 1; fi
+        test "$(grep -c '^CUDA execution: .* weights off PSF dense$' packed0.tif.log.txt)" -eq 4
     else
         test "$(grep -Ec '^CUDA weights: (packed|streamed) ' packed2.tif.log.txt)" -eq 4
         check_weight_bytes packed2.tif.log.txt

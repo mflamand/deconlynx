@@ -202,9 +202,45 @@ public:
                state.overlap>=0 && state.tiles>0 && state.visited==state.tiles &&
                state.peak && GpuMemoryPlan::Budget{state.budget}.fits(state.peak);
     }
+    static bool resident(GpuMemoryPlan::Budget budget,std::size_t peak,
+                         GpuMemoryPlan::Assembly output) {
+        return budget.fits(peak,output.bytes());
+    }
     static bool resident(const dw_tile_plan &state) {
-        const GpuMemoryPlan::Assembly output{state.width,state.height,state.depth};
-        return fits(state) && GpuMemoryPlan::Budget{state.budget}.fits(state.peak,output.bytes());
+        return fits(state) && resident({state.budget},state.peak,{state.width,state.height,state.depth});
+    }
+};
+
+// Immutable decision at the SHB boundary. Resolve one plan per actual
+// tile: edge tiles can use different FFTs. The tile budget already excludes
+// the resident output, so never subtract the accumulator a second time.
+struct ExecutionPlan {
+    enum class Output { direct, disk, resident };
+    VolumeShape input,base;
+    FftCandidate fft;
+    GpuMemoryPlan::Budget budget;
+    int bq,tiles,overlap;
+    bool packed_weights,compressed_psf;
+    Output output;
+
+    constexpr bool valid() const noexcept {
+        if(!FftLayout{input,base}.valid() || !fft.fits(budget.limit) ||
+           !fft.grid.contains(base) || bq<0 || bq>2 || tiles<1 || overlap<0) return false;
+        // Circular convolution must retain its period. BQ1 may pad XY only.
+        if(!bq && (!(fft.grid==base) || packed_weights)) return false;
+        if(bq==1 && fft.grid.z!=base.z) return false;
+        if((tiles==1)!=(output==Output::direct) || (tiles==1 && overlap)) return false;
+        if(compressed_psf && (tiles!=1 || !fft.shared || !packed_weights)) return false;
+        // Check even a cache hit against the minimum possible storage.
+        const GpuMemoryPlan memory{{input,fft.grid},fft.shared};
+        const auto weights=memory.weights();
+        const auto cost=compressed_psf?
+            GpuMemoryPlan::add(memory.without_psf(),weights.minimum()):
+            memory.dense(weights.preflight(bq>0,packed_weights));
+        return cost<=fft.bytes;
+    }
+    constexpr int layout() const noexcept {
+        return int(fft.shared) | (int(packed_weights)<<1);
     }
 };
 } // namespace deconlynx

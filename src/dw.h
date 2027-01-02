@@ -142,6 +142,7 @@ struct _dw_opts{
     int cuda_profile;
     int cuda_fft_auto;
     size_t cuda_layout_budget; /* Per-tile cap after any resident assembly; zero if unset. */
+    int cuda_tile_count; /* Actual layout while processing tiles; zero for a whole image. */
     struct dw_fft_choices *cuda_choices; /* Timing results only, no GPU allocations. */
     int auto_gpu; /* Runtime choice; also preserve latest-update semantics on fallback. */
     struct dw_gpu_plans *cuda_plans; /* Owned by this run, shared by serial tiles. */

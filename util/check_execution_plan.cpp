@@ -57,4 +57,22 @@ int main() {
     TilePlan(edge).measure(12,13,400,1);
     TilePlan(edge).measure(13,12,1001,0);
     assert(edge.untimed && edge.peak==1001 && !TilePlan::fits(edge));
+    using Output=ExecutionPlan::Output;
+    ExecutionPlan run{{8,8,7},{10,10,7},{{12,12,7},true,50000},{50000},2,4,192,true,false,Output::resident};
+    assert(run.valid() && run.layout()==3);
+    run.budget.limit--;
+    assert(!run.valid());
+    run.budget.limit++;
+    run.compressed_psf=true;
+    assert(!run.valid());
+    run.tiles=1; run.overlap=0; run.output=Output::direct;
+    assert(run.valid());
+    run.bq=0;
+    assert(!run.valid());
+    run.compressed_psf=false; run.packed_weights=false; run.fft.grid=run.base;
+    assert(run.valid());
+    run.bq=1; run.fft.grid.z++;
+    assert(!run.valid());
+    run.bq=2; run.fft.bytes=100;
+    assert(!run.valid());
 }

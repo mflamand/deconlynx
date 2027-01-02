@@ -249,6 +249,37 @@ with the allocated device bytes. Metadata is included in the device total.
 Check the budget boundaries without CUDA:
 `c++ -std=c++17 -fsyntax-only util/check_gpu_memory_plan.cpp`.
 
+### CUDA execution planning
+
+The [C++ execution planner](src/execution_plan.hpp) keeps decisions separate
+from the owners of CUDA allocations. The C SHB loop receives the validated
+FFT dimensions and storage flags before allocating its padded images.
+
+- `FftCandidate` keeps a grid, workspace choice, byte count, timing and
+  persistent cache slot together.
+- `FftPlanner` generates and ranks legal grids. It preserves the circular
+  grid for BQ 0 and the axial period for BQ 1. The compressed PSF search
+  prefers the smaller footprint within 2% of the fastest timing.
+- `FftPlanCache` holds up to 128 process-local choices and uses the existing
+  disk records. Disk hits reconstruct the candidate and recheck cuFFT
+  workspace. Neither cache stores image pixels or GPU handles.
+- `TilePlan` counts the runtime cost of repeated tile shapes while budgeting
+  only the largest tile. The first feasible division wins.
+- `ExecutionPlan` validates each actual tile against its boundary mode,
+  budget, FFT grid and output strategy. The `CUDA execution` log distinguishes
+  direct, resident and disk output. Packed weights describe the requested
+  policy; the later `CUDA weights` line reports the actual storage.
+
+Run the host policy tests without CUDA:
+
+```bash
+c++ -std=c++17 util/check_execution_plan.cpp -o /tmp/check_execution_plan
+/tmp/check_execution_plan
+```
+
+For numerical regression, keep FFT grids fixed and compare each tile layout
+with its own reference. Untiled and tiled runs need not match one another.
+
 ## Native Windows build with LLVM 23
 
 The tested Windows x64 build uses LLVM 23.1.7. The
