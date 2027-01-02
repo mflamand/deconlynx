@@ -39,7 +39,12 @@ void dw_shb_configure(ShbState *,const ShbParameters *);
 int dw_shb_next(ShbState *,int dump_interval,int *dump);
 void dw_shb_report(ShbState *,struct _dw_opts *,float);
 double dw_shb_alpha(const ShbState *);
-void dw_shb_advance(dw_shb_volumes *,float **,float **);
+typedef struct ShbCpuKernel ShbCpuKernel;
+float dw_shb_cpu_step(dw_shb_volumes *,ShbCpuKernel *,int64_t,int64_t,int64_t,
+                      float **,float **,double);
+float dw_shb_cpu_update(ShbCpuKernel *,const ShbParameters *,const float *,
+                        float *,double,float **);
+void dw_shb_project(float *,size_t,float);
 void dw_shb_previous(dw_shb_volumes *,float **,float **);
 #ifdef DW_CUDA
 CudaShbEngine *dw_shb_start(ShbState *,const ShbCudaConfig *,const float *,

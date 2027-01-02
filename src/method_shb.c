@@ -79,6 +79,38 @@ static float iter_shb(dw_fft * ff,
 }
 
 
+// Opaque to C++: FFTW complex types and OpenMP loops remain C-only.
+struct ShbCpuKernel {
+    dw_fft *ff;
+    const float *im;
+    fftwf_complex *spectrum;
+    float *weights;
+    int64_t m,n,p,a,b,c;
+    dw_opts *options;
+};
+
+float dw_shb_cpu_update(ShbCpuKernel *k,const ShbParameters *params,
+                        const float *x,float *xp,double alpha,float **next)
+{
+    const size_t count=dw_host_count(k->a,k->b,k->c);
+    // Eq. 7 extrapolates in place into the previous estimate.
+#pragma omp parallel for shared(x,xp)
+    for(size_t i=0;i<count;i++) {
+        xp[i]=x[i]+alpha*(x[i]-xp[i]);
+        if(xp[i]<params->background) xp[i]=params->background;
+    }
+    putdot(k->options);
+    return iter_shb(k->ff,next,k->im,k->spectrum,xp,k->weights,
+                    k->a,k->b,k->c,k->m,k->n,k->p,k->options,params->metric);
+}
+
+void dw_shb_project(float *x,size_t count,float background)
+{
+#pragma omp parallel for shared(x)
+    for(size_t i=0;i<count;i++)
+        if(x[i]<background) x[i]=background;
+}
+
 float * dw_shb_run(float * restrict im,
                        const int64_t M, const int64_t N, const int64_t P,
                        float * restrict psf,
@@ -382,6 +414,7 @@ float * dw_shb_run(float * restrict im,
         cK = NULL;
     }
 #endif
+    ShbCpuKernel cpu={ff,im,cK,W,M,N,P,wM,wN,wP,s};
     int index,dump;
     while((index=dw_shb_next(host->state,s->iterdump,&dump)) >= 0)
     {
@@ -409,67 +442,23 @@ float * dw_shb_run(float * restrict im,
             dw_host_reset(host->scratch);
         }
 
-        float * p = xp; /* Borrow the previous image for extrapolation. */
-
-        /* Eq. 10 in SHB paper */
-        double alpha = dw_shb_alpha(host->state);
+        const double alpha=dw_shb_alpha(host->state);
+        float err;
 #ifdef DW_CUDA
-        if(gpu)
-        {
-            float err = (float)dw_shb_step(gpu,alpha);
-            dw_shb_advance(host,NULL,NULL);
-            dw_shb_report(host->state,s,err);
-            if(s->tsv)
-            {
-                dw_shb_snapshot(gpu,x);
-                benchmark_write(s,index,err,x,M,N,P,wM,wN,wP);
-            }
-            continue;
-        }
+        if(gpu) err=(float)dw_shb_step(gpu,alpha);
+        else
 #endif
-
-
-#pragma omp parallel for shared(p, x, xp)
-            /* To be interpreted as p^k in Eq. 7 of SHB */
-            for(size_t kk = 0; kk<wMNP; kk++)
-            {
-                p[kk] = x[kk] + alpha*(x[kk]-xp[kk]);
-                if(p[kk]<params.background) p[kk]=params.background;
-            }
-
-
-        putdot(s);
-
-        float *next = NULL;
-        double err = iter_shb(ff,
-            &next,
-            im,
-            cK, // FFT of PSF
-            p, // Current guess
-            //p,
-            W, // Weights (to handle boundaries)
-            wM, wN, wP, // Expanded size
-            M, N, P, // Original size
-            s,params.metric);
-        /* Take the FFT result only after iter_shb has finished reading p. */
-        dw_host_take(host->previous,next,wM,wN,wP);
-        dw_shb_advance(host,&x,&xp);
-        /* Enforce a priori information about the lowest possible value */
-        if(params.positive)
         {
-#pragma omp parallel for shared(x)
-            for(size_t kk = 0; kk<wMNP; kk++)
-            {
-                if(x[kk] < params.background)
-                {
-                    x[kk] = params.background;
-                }
-            }
+            err=dw_shb_cpu_step(host,&cpu,wM,wN,wP,&x,&xp,alpha);
+            putdot(s);
         }
-        here();
-        putdot(s);
         dw_shb_report(host->state,s,err);
-        benchmark_write(s,index,err,x,M,N,P,wM,wN,wP);
+        if(s->tsv) {
+#ifdef DW_CUDA
+            if(gpu) dw_shb_snapshot(gpu,x);
+#endif
+            benchmark_write(s,index,err,x,M,N,P,wM,wN,wP);
+        }
 
     } /* End of main loop */
     float *out = NULL;

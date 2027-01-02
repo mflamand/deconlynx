@@ -173,6 +173,8 @@ int dw_shb_next(ShbState *state,int interval,int *dump)
 
 void dw_shb_report(ShbState *state,_dw_opts *options,float error)
 {
+    // Both engines report once after rotating their own estimates.
+    ++state->completed;
     state->monitor.report(options,error);
 }
 
@@ -181,11 +183,27 @@ double dw_shb_alpha(const ShbState *state)
     return state->momentum();
 }
 
-void dw_shb_advance(dw_shb_volumes *v,float **x,float **xp)
+struct CpuShbEngine {
+    dw_shb_volumes &v;
+    ShbCpuKernel *kernel;
+    int64_t a,b,c;
+
+    float step(float **x,float **xp,double alpha) {
+        const auto &p=v.state->parameters;
+        float *next=nullptr;
+        float error=dw_shb_cpu_update(kernel,&p,*x,*xp,alpha,&next);
+        // Only replace xp after the FFT has consumed its extrapolated data.
+        dw_host_take(v.previous,next,a,b,c);
+        v.state->rotate(v,x,xp);
+        if(p.positive) dw_shb_project(*x,dw_host_count(a,b,c),p.background);
+        return error;
+    }
+};
+
+float dw_shb_cpu_step(dw_shb_volumes *v,ShbCpuKernel *kernel,
+                      int64_t a,int64_t b,int64_t c,float **x,float **xp,double alpha)
 {
-    // CUDA already rotated device pointers; never swap its diagnostic buffer.
-    if(x) v->state->rotate(*v,x,xp);
-    ++v->state->completed;
+    return CpuShbEngine{*v,kernel,a,b,c}.step(x,xp,alpha);
 }
 
 void dw_shb_previous(dw_shb_volumes *v,float **x,float **xp)
