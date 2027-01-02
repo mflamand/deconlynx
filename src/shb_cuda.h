@@ -2,14 +2,11 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
-// Use the same headroom for layout, resident assembly and live FFT checks.
-static inline size_t dw_cuda_budget(size_t available)
-{
-    return available - available*7/100;
-}
 #ifdef __cplusplus
 extern "C" {
 #endif
+// C entry points use the same checked budget as CUDA allocation.
+size_t dw_cuda_budget(size_t available);
 typedef struct dw_gpu dw_gpu;
 typedef struct dw_profile dw_profile;
 dw_profile *gpu_profile_begin(FILE *);
@@ -19,6 +16,7 @@ int gpu_probe(void);
 typedef struct dw_gpu_plans dw_gpu_plans;
 typedef struct dw_assembly dw_assembly;
 dw_assembly *gpu_assembly_new(int64_t,int64_t,int64_t,size_t,FILE *);
+dw_assembly *gpu_plan_assembly(int64_t,int64_t,int64_t,size_t,size_t,size_t *,FILE *);
 void gpu_assembly_weights(dw_assembly *,const int64_t *,const int64_t *);
 void gpu_assembly_add(dw_assembly *,const dw_gpu_plans *,const int64_t *,const int64_t *,
                       float offset,int previous,int profile);

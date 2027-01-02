@@ -89,4 +89,13 @@ static_assert(!Assembly{1,-1,1}.fits(SIZE_MAX));
 static_assert(!Assembly{INT_MAX,2,1}.fits(SIZE_MAX));
 static_assert(!Assembly{1,1,INT64_MAX}.fits(SIZE_MAX));
 static_assert(Assembly{65536,1024,64}.bytes()==17448304640ULL);
+using Budget=GpuMemoryPlan::Budget;
+static_assert(Budget::from_free(100).limit==93 && Budget::from_free(99).limit==93);
+static_assert(Budget::from_free(0).limit==0);
+static_assert(Budget::from_free(SIZE_MAX).limit==SIZE_MAX/100*93+(SIZE_MAX%100*93+99)/100);
+static_assert(Budget{100}.capped(95).limit==95 && Budget{100}.capped(110).limit==100);
+static_assert(!Budget{SIZE_MAX}.fits(SIZE_MAX) && !Budget{SIZE_MAX}.fits(SIZE_MAX-1,2));
+static_assert(Budget{100}.fits(70,30) && !Budget{100}.fits(70,31));
+static_assert(Budget{100}.remaining(30)==70 && Budget{100}.remaining(101)==0);
+static_assert(Budget{22470973195ULL}.remaining(packed)==24853503);
 int main() {}

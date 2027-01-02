@@ -186,6 +186,14 @@ test "$(grep -c '^SHB initialization: CUDA flat' tiled_gpu.tif.log.txt)" -eq 4
 grep -q '^CUDA tile assembly: resident' tiled_gpu.tif.log.txt
 # One image accumulator survives the multiple FFT grids checked above.
 test "$(grep -c '^CUDA assembly allocation:' tiled_gpu.tif.log.txt)" -eq 1
+# The allocation log reports actual bytes; the global plan must include
+# them once, alongside the largest tile rather than the sum of all tiles.
+awk '/^CUDA assembly allocation:/ {allocated=$4}
+     /^CUDA global plan:/ {
+         if (!allocated || allocated != $7 || $5+$7 != $9 || $9+0 > $11+0) exit 1
+         seen++
+     }
+     END {if (seen!=1) exit 1}' tiled_gpu.tif.log.txt
 test "$(grep -c '^CUDA final readback: resident tile' tiled_gpu.tif.log.txt)" -eq 4
 DW_DISABLE_CUDA_ASSEMBLY=1 "$gpu" --method shbcuda --out disk.tif "${args[@]}"
 grep -q '^CUDA tile assembly: disk' disk.tif.log.txt

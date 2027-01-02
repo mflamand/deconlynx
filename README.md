@@ -196,7 +196,25 @@ weights or a compressed PSF where applicable. Invalid grids return `SIZE_MAX`.
 Check the layout rules without a GPU:
 `c++ -std=c++17 -fsyntax-only util/check_fft_layout.cpp`.
 
-### GPU memory plan: PSF and boundary weights
+### GPU memory plan
+
+The planner reserves 7% of free VRAM, rounded down to whole bytes. A
+later free-memory sample can tighten the job cap, but the reserve is not
+applied again to an already capped budget. Estimates are not reservations:
+an allocation can still fail if another program takes memory.
+
+- **Workspace:** fixed grids prefer a separate padded FP32 work volume
+  when it fits. Shared mode reuses the working spectrum. The FFT tuner
+  can time both modes unless an explicit work policy restricts it.
+- **cuFFT scratch:** forward and inverse plans execute serially. Both
+  preflight and allocation use the larger scratch request, not their sum.
+- **Assembly:** tiles run one at a time. The resident output needs one
+  FP32 stack plus one XY normalization plane. The `CUDA global plan` log
+  adds these bytes to the largest tile, including scratch. The earlier
+  `CUDA auto` peak describes only that tile. If the combined allocation
+  cannot fit, disk assembly preserves the original tile budget.
+
+#### PSF and boundary weights
 
 [`GpuMemoryPlan`](src/gpu_memory_plan.hpp) uses the FFT layout to count
 one tile's resident buffers. The working spectrum always stays dense.

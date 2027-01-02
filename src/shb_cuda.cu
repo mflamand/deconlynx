@@ -72,6 +72,7 @@ using grid=VolumeShape; // The planner's grid is a logical real-space shape.
 using deconlynx::FftLayout;
 using deconlynx::GpuMemoryPlan;
 using WeightPlan=GpuMemoryPlan::Weights;
+using Budget=GpuMemoryPlan::Budget;
 static_assert(sizeof(unsigned)==WeightPlan::word && sizeof(float)==WeightPlan::word);
 static_assert(sizeof(cufftComplex)==2*sizeof(float));
 
@@ -157,6 +158,11 @@ void gpu_profile_end(dw_profile *p,int readback)
             (p->ms[2]+p->ms[6])/1000,p->ms[0]/1000,p->ms[4]/1000,p->ms[8]/1000);
     for(auto e:p->edge) CUDA(cudaEventDestroy(e));
     delete p;
+}
+
+size_t dw_cuda_budget(size_t available)
+{
+    return Budget::from_free(available).limit;
 }
 
 size_t gpu_free_bytes(void)
@@ -406,6 +412,23 @@ dw_assembly *gpu_assembly_new(int64_t m,int64_t n,int64_t p,size_t headroom,FILE
     return a.release();
 }
 
+// A tile is transient, but the assembly allocation stays resident for
+// the whole image. Charge it once, not once per tile. Preserve the job
+// cap on failure so the disk path has the original workspace budget.
+dw_assembly *gpu_plan_assembly(int64_t m,int64_t n,int64_t p,size_t limit,
+                               size_t peak,size_t *job_cap,FILE *log)
+{
+    const auto budget=Budget{limit}.capped(*job_cap?*job_cap:SIZE_MAX);
+    const auto assembly=GpuMemoryPlan::Assembly{m,n,p}.bytes();
+    auto acc=budget.fits(peak,assembly)?
+        gpu_assembly_new(m,n,p,budget.remaining(peak),log):nullptr;
+    const auto resident=acc?acc->accumulator.bytes():0;
+    if(acc) *job_cap=budget.remaining(resident);
+    if(log) fprintf(log,"CUDA global plan: tile %zu assembly %zu total %zu budget %zu\n",
+                    peak,resident,GpuMemoryPlan::add(peak,resident),budget.limit);
+    return acc;
+}
+
 struct roi {
     int4 x,y;
     int w,h;
@@ -575,17 +598,18 @@ size_t gpu_fixed_grid(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
             if(old->workspace.matches(device,a,b,c) &&
                bool(g->weight)==bool(weighted) &&
                WorkOptions::allowed(mode,bool(g->row_extra))){
-                *shared=(g->row_extra!=0) | (g->packed?packed_bit:0);
                 // An ordinary cached tile can be repacked for a different
                 // PSF. Only a resident PSF trial guarantees measured bytes.
                 const auto bytes=g->packed && !g->compressed.words?
                     WeightPlan{size_t(g->total)}.reserve():g->weight_bytes;
-                return GpuMemoryPlan::add(g->required,bytes);
+                if(Budget{limit}.fits(g->required,bytes)){
+                    if(shared) *shared=(g->row_extra!=0) | (g->packed?packed_bit:0);
+                    return GpuMemoryPlan::add(g->required,bytes);
+                }
             }
         }
         gpu_release_plans(slot);
-        size_t live=dw_cuda_budget(gpu_free_bytes());
-        if(live<limit) limit=live;
+        limit=Budget::from_free(gpu_free_bytes()).capped(limit).limit;
     }
     for(int packed=0;packed<=int(weighted!=0);++packed){
         if(weighted && (packed ? weight_mode()==DENSE_WEIGHTS : weight_mode()==PACKED_WEIGHTS)) continue;
@@ -802,27 +826,27 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
         fprintf(log,"CUDA FFT %s: %dx%dx%d -> %dx%dx%d (%zu MiB estimated peak) work=%s\n",
                 reason,base.x,base.y,base.z,d.x,d.y,d.z,(bytes+1048575)>>20,work_name(compact));
     };
-    auto budget=[](){return dw_cuda_budget(gpu_free_bytes());};
+    auto budget=[cap](){return Budget::from_free(gpu_free_bytes()).capped(cap);};
     for(auto &e:(*cache)->entries){
         if(e.packed!=packed || e.device!=device || e.bq!=bq || e.mode!=mode || !(e.input==input) || !(e.base==base)) continue;
-        if(timing && e.bytes<=cap){
+        if(timing && Budget{cap}.fits(e.bytes)){
             *timing=e.ms;
             use(e.pick,"preflight hit",e.bytes,e.shared);
             return e.bytes;
         }
         auto old=*slot;
-        if(!timing && old && old->workspace.matches(device,e.pick.x,e.pick.y,e.pick.z) &&
+        if(!timing && old && Budget{cap}.fits(e.bytes) &&
+           old->workspace.matches(device,e.pick.x,e.pick.y,e.pick.z) &&
            old->workspace.reusable(input,e.shared,packed,true)){
             use(e.pick,"cache hit",e.bytes,e.shared);
             return e.bytes;
         }
         gpu_release_plans(slot);
-        if(!timing && e.bytes<=cap && e.bytes<=budget()){ use(e.pick,"cache hit",e.bytes,e.shared); return e.bytes; }
+        if(!timing && budget().fits(e.bytes)){ use(e.pick,"cache hit",e.bytes,e.shared); return e.bytes; }
         e={}; // Re-tune when the cached choice no longer fits.
     }
     gpu_release_plans(slot);
-    const size_t live=budget();
-    const size_t limit=cap<live?cap:live;
+    const size_t limit=budget().limit;
     auto smooth=[&](int factor,int align){
         return grid{smooth_length(base.x,factor,align),smooth_length(base.y,factor,align),
                     bq==1 ? base.z : smooth_length(base.z,7,1)};
@@ -1357,8 +1381,7 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
     // Both streams need metadata and a guard even for a constant volume.
     const size_t min_psf=psf_cache::table_bytes(unsigned(freq))+sizeof(unsigned);
     const size_t min_weights=memory.weights().minimum();
-    size_t live=dw_cuda_budget(gpu_free_bytes());
-    if(live<cap) cap=live;
+    cap=Budget::from_free(gpu_free_bytes()).capped(cap).limit;
     if(!memory.pack_limit(cap,min_psf,min_weights)) return SIZE_MAX;
     int device;
     CUDA(cudaGetDevice(&device));
@@ -1398,7 +1421,7 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
     if(g->required==SIZE_MAX || g->required>cap) return reject();
     bool fit=prepare_weights(tile,cap-g->required);
     const size_t amount=memory.compressed(spectrum_bytes,g->weight_bytes);
-    fit=fit && amount!=SIZE_MAX && amount<=cap;
+    fit=fit && Budget{cap}.fits(amount);
     fprintf(log,"CUDA spectrum %s: %dx%dx%d PSF %zu weights %zu total %zu budget %zu %s\n",
             keep?"selection":"trial",d.x,d.y,d.z,spectrum_bytes,g->weight_bytes,
             amount,cap,fit?"fit":"rejected");

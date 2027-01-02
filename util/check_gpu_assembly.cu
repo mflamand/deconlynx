@@ -21,6 +21,18 @@ int main()
     CHECK(!GpuAssembly::fits(m,n,p,bytes-1));
     CHECK(GpuAssembly::fits(m,n,p,bytes));
     CHECK(!gpu_assembly_new(m,n,p,bytes-1,nullptr));
+    // The job cap can be tighter than a later free-memory sample. A
+    // rejected accumulator must not charge anything to the disk path.
+    constexpr size_t tile=4096;
+    size_t cap=tile+bytes-1;
+    CHECK(!gpu_plan_assembly(m,n,p,tile+bytes,tile,&cap,nullptr));
+    CHECK(cap==tile+bytes-1);
+    cap=0;
+    CHECK(!gpu_plan_assembly(m,n,p,tile+bytes-1,tile,&cap,nullptr) && !cap);
+    auto exact=gpu_plan_assembly(m,n,p,tile+bytes,tile,&cap,nullptr);
+    CHECK(exact && cap==tile);
+    gpu_assembly_discard(&exact);
+    CHECK(dw_cuda_budget(100)==93 && dw_cuda_budget(99)==93);
     CHECK(cudaGetLastError()==cudaSuccess);
     for(int i=0;i<16;++i){
         GpuAssembly a;

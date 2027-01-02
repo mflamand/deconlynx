@@ -44,6 +44,27 @@ struct GpuMemoryPlan {
         return b>SIZE_MAX-a?SIZE_MAX:a+b;
     }
 
+    // Apply the reserve to a free-memory sample, never to an already
+    // capped budget. Split the product to preserve floor(7*free/100)
+    // even for a synthetic sample near SIZE_MAX.
+    struct Budget {
+        std::size_t limit;
+        static constexpr Budget from_free(std::size_t available) noexcept {
+            const auto reserve=(available/100)*7+(available%100)*7/100;
+            return {available-reserve};
+        }
+        constexpr Budget capped(std::size_t cap) const noexcept {
+            return {cap<limit?cap:limit};
+        }
+        constexpr bool fits(std::size_t tile,std::size_t resident=0) const noexcept {
+            const auto total=add(tile,resident);
+            return total!=SIZE_MAX && total<=limit;
+        }
+        constexpr std::size_t remaining(std::size_t used) const noexcept {
+            return fits(used)?limit-used:0;
+        }
+    };
+
     // Weight encoding is independent of PSF storage. The codec handles
     // whole groups, including the final partially occupied group.
     struct Weights {

@@ -2203,7 +2203,10 @@ static dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i6
         if(need>=budget) return NULL;
         if(need>peak) peak=need;
     }
-    dw_assembly *acc=gpu_assembly_new(T->M,T->N,T->P,budget-peak,s->log);
+    // Keep the accumulator charged against the job cap for all cached
+    // and newly planned tiles. Disk fallback leaves the cap unchanged.
+    dw_assembly *acc=gpu_plan_assembly(T->M,T->N,T->P,budget,peak,
+                                       &s->cuda_layout_budget,s->log);
     if(acc){
         for(int i=0;i<T->nTiles;i++)
             gpu_assembly_weights(acc,T->tiles[i]->pos,T->tiles[i]->xpos);
