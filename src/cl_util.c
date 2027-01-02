@@ -83,7 +83,7 @@ static int clu_release(clu_env_t * C, cl_mem buf)
         fprintf(stderr, "clu_release WARNING\n"
                 " - Object has a reference count > 1\n");
     }
-    check_CL(clReleaseMemObject(buf));
+    check_CL(dw_cl_release(C->buffers,buf));
     C->n_release++;
     return 0;
 }
@@ -271,7 +271,7 @@ fimcl_t * fimcl_new(clu_env_t * clu, fimcl_type type,
 
     Y->buf_size_nf = fimcl_ncx(Y)*2;
 
-    Y->buf = clCreateBuffer(clu->context,
+    Y->buf = dw_cl_buffer(clu->buffers,clu->context,
                             CL_MEM_READ_WRITE,
                             Y->buf_size_nf*sizeof(float),
                             NULL, &ret );
@@ -891,7 +891,7 @@ fimcl_t * fimcl_ifft(fimcl_t * fX)
     X->clu = fX->clu;
 
     cl_int ret;
-    X->buf = clCreateBuffer(fX->clu->context,
+    X->buf = dw_cl_buffer(fX->clu->buffers,fX->clu->context,
                             CL_MEM_READ_WRITE,
                             padsize(fX->M)*fX->N*fX->P *  sizeof(float),
                             NULL, &ret );
@@ -1010,7 +1010,7 @@ fimcl_t * fimcl_fft(fimcl_t * X)
 
     cl_int ret;
     fX->buf_size_nf = cMNP * 2;
-    fX->buf = clCreateBuffer(X->clu->context,
+    fX->buf = dw_cl_buffer(X->clu->buffers,X->clu->context,
                              CL_MEM_READ_WRITE,
                              fX->buf_size_nf *  sizeof(float),
                              NULL, &ret );
@@ -1330,6 +1330,8 @@ clu_env_t * clu_new(int verbose, int cl_device)
 
     clu_env_t * env = calloc(1, sizeof(clu_env_t));
     env->verbose = verbose;
+    env->buffers=dw_cl_buffers_new();
+    if(!env->buffers) check_CL(CL_OUT_OF_HOST_MEMORY);
 
 
 #ifndef VKFFT
@@ -1546,7 +1548,7 @@ int clu_prepare_kernels(clu_env_t * clu,
 
     float value = 0;
     cl_int status;
-    clu->float_gpu = clCreateBuffer(clu->context,
+    clu->float_gpu = dw_cl_buffer(clu->buffers,clu->context,
                                     CL_MEM_READ_ONLY,
                                     sizeof(float),
                                     NULL, &status);
@@ -1793,6 +1795,7 @@ void clu_destroy(clu_env_t * clu)
     clu->update_y_kernel = NULL;
 
     check_CL(clFinish(clu->command_queue));
+    dw_cl_buffers_free(clu->buffers);
     check_CL(clReleaseCommandQueue(clu->command_queue) );
     check_CL(clReleaseContext(clu->context));
 
@@ -2189,7 +2192,7 @@ cl_int clu_increase_clfft_buffer(clu_env_t * clu, size_t req_size)
         /* If there was already a smaller buffer allocated */
         clu_release(clu, clu->clfft_buffer);
     }
-    clu->clfft_buffer = clCreateBuffer(clu->context,
+    clu->clfft_buffer = dw_cl_buffer(clu->buffers,clu->context,
                                        CL_MEM_READ_WRITE,
                                        req_size,
                                        NULL, &ret );
@@ -2331,7 +2334,7 @@ void clu_benchmark_transfer(clu_env_t * clu)
     }
     struct timespec t0, t1;
     cl_int ret;
-    cl_mem buf_gpu = clCreateBuffer(clu->context,
+    cl_mem buf_gpu = dw_cl_buffer(clu->buffers,clu->context,
                                     mem_flag,
                                     buf_size_nf*sizeof(float),
                                     NULL, &ret );
@@ -2497,7 +2500,7 @@ float fimcl_error_idiv(fimcl_t * forward, fimcl_t * image)
 
     /* Create a buffer for the partial sums */
     if(timers){dw_gettime(&t0);}
-    cl_mem partial_sums_gpu = clCreateBuffer(forward->clu->context,
+    cl_mem partial_sums_gpu = dw_cl_buffer(forward->clu->buffers,forward->clu->context,
                                              CL_MEM_WRITE_ONLY,
                                              numWorkGroups * sizeof(float),
                                              NULL,

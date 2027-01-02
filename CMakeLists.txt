@@ -312,7 +312,7 @@ set(dw_bw_SOURCES
       add_definitions(-DOPENCL)
       add_definitions(-DVKFFT_BACKEND=3)
       target_include_directories(dw PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/VkFFT/vkFFT/)
-      target_sources(dw PRIVATE src/cl_util.c)
+      target_sources(dw PRIVATE src/cl_util.c src/opencl_host.cpp)
       target_sources(dw PRIVATE src/method_shb_cl.c)
       target_sources(dw PRIVATE src/method_shb_cl2.c)
     else()

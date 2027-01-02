@@ -44,6 +44,7 @@
 #endif
 
 #include "fim.h"
+#include "opencl_host.h"
 
 /* Pad first dimension */
 #define PAD_FIRST_DIM 1
@@ -58,6 +59,7 @@ typedef struct{
 
 typedef struct{
     int verbose;
+    OpenClBuffers *buffers;
     cl_context context;
     cl_platform_id platform_id;
     cl_device_id device_id;
