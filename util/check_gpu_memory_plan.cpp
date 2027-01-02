@@ -74,4 +74,10 @@ constexpr bool workspace_cases() {
            P::Workspace{SIZE_MAX-5,6}.bytes(false)==SIZE_MAX;
 }
 static_assert(workspace_cases());
+using Scratch=GpuMemoryPlan::Scratch;
+static_assert(Scratch{}.peak()==0);
+static_assert(Scratch{42,17}.peak()==42 && Scratch{17,42}.peak()==42);
+static_assert(Scratch{0,SIZE_MAX}.peak()==SIZE_MAX);
+static_assert(Scratch{SIZE_MAX,0}.peak()==SIZE_MAX);
+static_assert(Scratch{4079910912ULL,4079910912ULL}.peak()==boundary.scratch);
 int main() {}

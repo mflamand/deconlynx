@@ -11,6 +11,16 @@ struct GpuMemoryPlan {
     bool shared;
     std::size_t scratch=0;
 
+    // Forward and inverse execute serially on the same work area.
+    // A failed query (SIZE_MAX) invalidates the pair, even if its
+    // other direction needs no scratch at all.
+    struct Scratch {
+        std::size_t forward=0,inverse=0;
+        constexpr std::size_t peak() const noexcept {
+            return forward>inverse?forward:inverse;
+        }
+    };
+
     static constexpr std::size_t add(std::size_t a,std::size_t b) noexcept {
         return b>SIZE_MAX-a?SIZE_MAX:a+b;
     }

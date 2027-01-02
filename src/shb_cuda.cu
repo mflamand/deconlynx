@@ -231,16 +231,18 @@ static const char *work_name(bool shared){ return shared?"shared":"separate"; }
 // so only the larger requirement contributes to the live memory footprint.
 static size_t estimate_scratch(VolumeShape d)
 {
-    size_t peak=0;
-    const cufftType types[]={CUFFT_R2C,CUFFT_C2R};
-    for(auto type:types){
+    GpuMemoryPlan::Scratch scratch;
+    // Release each probe before creating the next handle. Only byte
+    // counts survive; the execution pair is built transactionally below.
+    auto query=[&](cufftType type,size_t &bytes){
         CufftPlan plan;
-        size_t scratch=0;
-        if(plan.make3d(d.z,d.y,d.x,type,&scratch)!=CUFFT_SUCCESS) return SIZE_MAX;
+        if(plan.make3d(d.z,d.y,d.x,type,&bytes)!=CUFFT_SUCCESS) return false;
         FFT(plan.reset());
-        if(scratch>peak) peak=scratch;
-    }
-    return peak;
+        return true;
+    };
+    if(!query(CUFFT_R2C,scratch.forward) || !query(CUFFT_C2R,scratch.inverse))
+        return SIZE_MAX;
+    return scratch.peak();
 }
 
 static size_t compact_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
@@ -299,11 +301,12 @@ public:
         if(forward_) return true;
         GpuBuffer<unsigned char> area;
         CufftPlan f,r;
-        size_t fw=0,inv=0;
+        GpuMemoryPlan::Scratch scratch;
         auto d=shape_;
-        if(f.make3d(d.z,d.y,d.x,CUFFT_R2C,&fw)!=CUFFT_SUCCESS ||
-           r.make3d(d.z,d.y,d.x,CUFFT_C2R,&inv)!=CUFFT_SUCCESS) return false;
-        const size_t need=fw>inv?fw:inv;
+        if(f.make3d(d.z,d.y,d.x,CUFFT_R2C,&scratch.forward)!=CUFFT_SUCCESS ||
+           r.make3d(d.z,d.y,d.x,CUFFT_C2R,&scratch.inverse)!=CUFFT_SUCCESS) return false;
+        const size_t need=scratch.peak();
+        if(need==SIZE_MAX) return false;
         if(need && (area.allocate(need)!=cudaSuccess ||
                     f.set_work_area(area.data())!=CUFFT_SUCCESS ||
                     r.set_work_area(area.data())!=CUFFT_SUCCESS)) return false;
@@ -311,7 +314,7 @@ public:
         forward_=std::move(f);
         inverse_=std::move(r);
         if(log) fprintf(log,"Shared cuFFT workspace: %zu bytes (forward %zu, inverse %zu)\n",
-                        need,fw,inv);
+                        need,scratch.forward,scratch.inverse);
         return true;
     }
     void release()
