@@ -49,7 +49,7 @@ pushd obj
 rem Compile host C++ separately; the C-only flags below must not reach it.
 rem Use the same dynamic MSVC runtime as the C and CUDA objects.
 clang-cl /nologo /O2 /MD /DNDEBUG /DWINDOWS /std:c++20 /EHsc /Zc:__cplusplus /c "%SRC%\cli_identity.cpp" /Focli_identity.obj || exit /b 1
-clang-cl /nologo /O2 /MD /DNDEBUG /DWINDOWS /std:c++20 /EHsc /Zc:__cplusplus /c "%SRC%\shb_host.cpp" /Foshb_host.obj || exit /b 1
+clang-cl /nologo /O2 /MD /DNDEBUG /DWINDOWS /DDW_CUDA /std:c++20 /EHsc /Zc:__cplusplus /c "%SRC%\shb_host.cpp" /Foshb_host.obj || exit /b 1
 for %%f in (cl_util method_shb_cl method_shb_cl2) do (
   clang-cl %FLAGS% /c "%SRC%\%%f.c" /Fo%%f.obj || exit /b 1
 )

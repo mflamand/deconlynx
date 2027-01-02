@@ -365,13 +365,13 @@ float * dw_shb_run(float * restrict im,
 
 
 #ifdef DW_CUDA
-    dw_gpu *gpu = NULL;
-    dw_profile *profile = NULL;
+    CudaShbEngine *gpu = NULL;
     if(s->method == DW_METHOD_SHBCUDA)
     {
-        if(s->cuda_profile) profile=gpu_profile_begin(s->log);
-        gpu = gpu_start(M,N,P,execution.a,execution.b,execution.c,im,x,flat_value,
-                        execution.weighted,cK,key,hit,&s->cuda_plans,s->log,profile,execution.layout);
+        const ShbCudaConfig job={M,N,P,execution,&s->cuda_plans,s->log,
+            s->cuda_profile,s->cuda_latest,s->cuda_assembly!=NULL,
+            s->fulldump || getenv("DW_DISABLE_CUDA_CROP")};
+        gpu=dw_shb_start(host->state,&job,im,x,flat_value,cK,key,hit);
         // Diagnostics read back the current estimate during iteration.
         // Normal CUDA output needs no padded host buffer.
         if(device_flat && (s->iterdump > 0 || s->tsv))
@@ -389,7 +389,7 @@ float * dw_shb_run(float * restrict im,
             if(it->iter % s->iterdump == 0)
             {
 #ifdef DW_CUDA
-                if(gpu) gpu_read(gpu,x,0);
+                if(gpu) dw_shb_snapshot(gpu,x);
 #endif
                 float * temp = dw_host_take(host->scratch,
                     fim_subregion(x,wM,wN,wP,M,N,P),M,N,P);
@@ -418,14 +418,13 @@ float * dw_shb_run(float * restrict im,
 #ifdef DW_CUDA
         if(gpu)
         {
-            double err = gpu_step(gpu,alpha,params.background,params.positive,
-                                  params.metric == DW_METRIC_IDIV,profile);
+            double err = dw_shb_step(gpu,alpha);
             dw_shb_advance(host,NULL,NULL);
             dw_iterator_set_error(it,err);
             dw_iterator_show(it,s);
             if(s->tsv)
             {
-                gpu_read(gpu,x,0);
+                dw_shb_snapshot(gpu,x);
                 benchmark_write(s,it->iter,it->error,x,M,N,P,wM,wN,wP);
             }
             continue;
@@ -481,32 +480,7 @@ float * dw_shb_run(float * restrict im,
 #ifdef DW_CUDA
     if(gpu)
     {
-        gpu_profile_mark(profile,"iterations");
-        /* Upstream saves the previous iterate. Only --cuda-latest selects
-           the just-completed update; the CPU comparison must use N+1. */
-        // Preserve full diagnostic volumes and a control path for comparing
-        // the old CPU crop. Otherwise download only the unpadded tile.
-        if(s->cuda_assembly)
-        {
-            // The caller consumes the selected GPU iterate before the next
-            // tile can recycle the workspace. No intermediate host tile.
-            fprintf(s->log,"CUDA final readback: resident tile\n");
-        }
-        else if(s->fulldump || getenv("DW_DISABLE_CUDA_CROP"))
-        {
-            if(!x) x = dw_host_alloc(host->current,wM,wN,wP);
-            gpu_read(gpu,x,!s->cuda_latest);
-            fprintf(s->log,"CUDA final readback: padded %zu bytes\n",wMNP*sizeof(float));
-        }
-        else
-        {
-            size_t bytes = input_count*sizeof(float);
-            out = dw_host_alloc(host->scratch,M,N,P);
-            gpu_read_cropped(gpu,out,!s->cuda_latest);
-            fprintf(s->log,"CUDA final readback: cropped %zu bytes\n",bytes);
-        }
-        gpu_profile_end(profile,!s->cuda_assembly);
-        /* The run owns this workspace until a shape change or final cleanup. */
+        out=dw_shb_finish(gpu,host,&x);
     }
 #endif
     // Only the CPU path swaps host iterates. CUDA selected the result above.

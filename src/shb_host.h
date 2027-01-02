@@ -2,6 +2,17 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "shb_iteration.h"
+#ifdef DW_CUDA
+#include "shb_cuda.h"
+typedef struct CudaShbEngine CudaShbEngine;
+typedef struct {
+    int64_t m,n,p;
+    dw_execution_plan plan;
+    dw_gpu_plans **plans;
+    FILE *log;
+    int profiling,latest,resident,full;
+} ShbCudaConfig;
+#endif
 
 /* Private bridge: the C++ entry point owns these slots on its stack. C
  * borrows their data for the numerical loop, never the owners themselves. */
@@ -28,6 +39,13 @@ dw_iterator_t *dw_shb_configure(ShbState *,const ShbParameters *);
 double dw_shb_alpha(const ShbState *);
 void dw_shb_advance(dw_shb_volumes *,float **,float **);
 void dw_shb_previous(dw_shb_volumes *,float **,float **);
+#ifdef DW_CUDA
+CudaShbEngine *dw_shb_start(ShbState *,const ShbCudaConfig *,const float *,
+    const float *,float,const void *,dw_psf_key,int);
+double dw_shb_step(CudaShbEngine *,double);
+void dw_shb_snapshot(CudaShbEngine *,float *);
+float *dw_shb_finish(CudaShbEngine *,dw_shb_volumes *,float **);
+#endif
 #ifdef __cplusplus
 }
 #endif

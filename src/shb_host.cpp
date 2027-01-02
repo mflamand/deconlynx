@@ -6,7 +6,49 @@
 using deconlynx::VolumeShape;
 struct dw_host_volume { deconlynx::HostVolume<float> image; };
 
+#ifdef DW_CUDA
+// Per-tile execution borrows the run's plans. The assembly still needs
+// the selected device estimate after this engine goes out of scope.
+struct CudaShbEngine {
+    ShbCudaConfig job{};
+    dw_gpu *gpu=nullptr;
+    dw_profile *profile=nullptr;
+    ShbParameters params{};
+
+    double step(double alpha) {
+        return gpu_step(gpu,alpha,params.background,params.positive,
+                        params.metric==DW_METRIC_IDIV,profile);
+    }
+    float *finish(dw_shb_volumes &v,float *&x) {
+        gpu_profile_mark(profile,"iterations");
+        float *out=nullptr;
+        const auto &d=job.plan;
+        // Iteration diagnostics always use current, but legacy final output
+        // selects previous unless --cuda-latest was requested.
+        if(job.resident) {
+            std::fprintf(job.log,"CUDA final readback: resident tile\n");
+        } else if(job.full) {
+            if(!x) x=dw_host_alloc(v.current,d.a,d.b,d.c);
+            gpu_read(gpu,x,!job.latest);
+            std::fprintf(job.log,"CUDA final readback: padded %zu bytes\n",
+                         dw_host_count(d.a,d.b,d.c)*sizeof(float));
+        } else {
+            out=dw_host_alloc(v.scratch,job.m,job.n,job.p);
+            gpu_read_cropped(gpu,out,!job.latest);
+            std::fprintf(job.log,"CUDA final readback: cropped %zu bytes\n",
+                         dw_host_count(job.m,job.n,job.p)*sizeof(float));
+        }
+        gpu_profile_end(profile,!job.resident);
+        profile=nullptr;
+        return out;
+    }
+};
+#endif
+
 struct ShbState {
+#ifdef DW_CUDA
+    CudaShbEngine cuda;
+#endif
     int completed=0;
     dw_iterator_t iterator{};
     ShbParameters parameters{};
@@ -23,6 +65,27 @@ struct ShbState {
         *xp=v.previous->image.data();
     }
 };
+
+#ifdef DW_CUDA
+CudaShbEngine *dw_shb_start(ShbState *state,const ShbCudaConfig *job,
+    const float *im,const float *x,float flat,const void *spectrum,dw_psf_key key,int hit)
+{
+    auto &engine=state->cuda;
+    engine.job=*job;
+    engine.params=state->parameters;
+    const auto &d=job->plan;
+    if(job->profiling) engine.profile=gpu_profile_begin(job->log);
+    engine.gpu=gpu_start(job->m,job->n,job->p,d.a,d.b,d.c,im,x,flat,
+        d.weighted,spectrum,key,hit,job->plans,job->log,engine.profile,d.layout);
+    return &engine;
+}
+double dw_shb_step(CudaShbEngine *engine,double alpha) { return engine->step(alpha); }
+void dw_shb_snapshot(CudaShbEngine *engine,float *x) { gpu_read(engine->gpu,x,0); }
+float *dw_shb_finish(CudaShbEngine *engine,dw_shb_volumes *v,float **x)
+{
+    return engine->finish(*v,*x);
+}
+#endif
 
 // Keep the existing deconvolve_shb C ABI. Each invocation (including a
 // single tile) has a stack frame that releases its images on every return.
