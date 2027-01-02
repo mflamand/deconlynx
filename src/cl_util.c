@@ -1330,8 +1330,6 @@ clu_env_t * clu_new(int verbose, int cl_device)
 
     clu_env_t * env = calloc(1, sizeof(clu_env_t));
     env->verbose = verbose;
-    env->buffers=dw_cl_buffers_new();
-    if(!env->buffers) check_CL(CL_OUT_OF_HOST_MEMORY);
 
 
 #ifndef VKFFT
@@ -1369,11 +1367,9 @@ clu_env_t * clu_new(int verbose, int cl_device)
                                     &ret);
     check_CL(ret);
 
-    // Create a command queue
-    env->command_queue = clCreateCommandQueue(env->context,
-                                              env->device_id,
-                                              0,
-                                              &ret);
+    // Context ownership transfers even when queue creation fails.
+    env->owner=dw_cl_adopt(env->context,env->device_id,&env->command_queue,
+                           &env->buffers,&ret);
     check_CL(ret);
     if(env->verbose > 1)
     {
@@ -1764,40 +1760,7 @@ void clu_destroy(clu_env_t * clu)
         clu_release(clu, clu->float_gpu);
     }
 
-    /* Clear up the OpenCL stuff */
-    check_CL(clFlush(clu->command_queue));
-    /* For complex data */
-    clu_kernel_destroy(clu->kern_mul);
-    clu->kern_mul = NULL;
-    clu_kernel_destroy(clu->kern_mul_conj);
-    clu->kern_mul_conj = NULL;
-    clu_kernel_destroy(clu->kern_mul_inplace);
-    clu->kern_mul_inplace = NULL;
-    clu_kernel_destroy(clu->kern_mul_conj_inplace);
-    clu->kern_mul_conj_inplace = NULL;
-    /* For real data */
-
-    clu_kernel_destroy(clu->kern_real_mul_inplace);
-    clu->kern_real_mul_inplace = NULL;
-    clu_kernel_destroy(clu->kern_real_positivity);
-    clu->kern_real_positivity = NULL;
-
-    clu_kernel_destroy(clu->kern_shb_update);
-    clu->kern_shb_update = NULL;
-
-    clu_kernel_destroy(clu->kern_preprocess_image);
-    clu->kern_preprocess_image = NULL;
-
-    clu_kernel_destroy(clu->idiv_kernel);
-    clu->idiv_kernel = NULL;
-
-    clu_kernel_destroy(clu->update_y_kernel);
-    clu->update_y_kernel = NULL;
-
-    check_CL(clFinish(clu->command_queue));
-    dw_cl_buffers_free(clu->buffers);
-    check_CL(clReleaseCommandQueue(clu->command_queue) );
-    check_CL(clReleaseContext(clu->context));
+    dw_cl_close(clu->owner);
 
 
     if(clu->n_alloc != clu->n_release)
@@ -1829,7 +1792,8 @@ clu_kernel_t * clu_kernel_newa(clu_env_t * env,
                                const char * kernel_name,
                                const char * argument_string)
 {
-    clu_kernel_t * clk = calloc(1, sizeof(clu_kernel_t));
+    clu_kernel_t *clk=dw_cl_kernel(env->owner);
+    if(!clk) check_CL(CL_OUT_OF_HOST_MEMORY);
     cl_int ret = CL_SUCCESS;
 
     // Create a program from the kernel source
@@ -1839,7 +1803,7 @@ clu_kernel_t * clu_kernel_newa(clu_env_t * env,
 
     if(program_code == NULL)
     {
-        char * file_str = read_program(file, &source_size);
+        file_str = read_program(file, &source_size);
         source_str = (const char *) file_str;
     } else {
         if(program_code == NULL)
@@ -1918,19 +1882,6 @@ clu_kernel_t * clu_kernel_newa(clu_env_t * env,
 }
 
 
-void clu_kernel_destroy(clu_kernel_t * kern)
-{
-    if(kern == NULL)
-    {
-        fprintf(stderr, "Warning: Calling clu_kernel_destroy(NULL)\n");
-        return;
-    }
-    check_CL( clReleaseKernel(kern->kernel));
-    check_CL( clReleaseProgram(kern->program));
-    free(kern);
-
-    return;
-}
 
 
 cl_uint clu_wait_for_event(cl_event clev, size_t ns)

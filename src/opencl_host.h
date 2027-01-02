@@ -11,10 +11,13 @@
 extern "C" {
 #endif
 typedef struct OpenClBuffers OpenClBuffers;
-OpenClBuffers *dw_cl_buffers_new(void);
+typedef struct OpenClContext OpenClContext;
+typedef struct { cl_kernel kernel; cl_program program; } clu_kernel_t;
+OpenClContext *dw_cl_adopt(cl_context,cl_device_id,cl_command_queue *,OpenClBuffers **,cl_int *);
+clu_kernel_t *dw_cl_kernel(OpenClContext *);
+void dw_cl_close(OpenClContext *);
 cl_mem dw_cl_buffer(OpenClBuffers *,cl_context,cl_mem_flags,size_t,void *,cl_int *);
 cl_int dw_cl_release(OpenClBuffers *,cl_mem);
-void dw_cl_buffers_free(OpenClBuffers *);
 #ifdef __cplusplus
 }
 #endif

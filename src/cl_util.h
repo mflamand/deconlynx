@@ -51,15 +51,12 @@
 
 const char* clGetErrorString(int errorCode);
 
-typedef struct{
-    cl_kernel kernel;
-    cl_program program;
-} clu_kernel_t;
 
 
 typedef struct{
     int verbose;
     OpenClBuffers *buffers;
+    OpenClContext *owner;
     cl_context context;
     cl_platform_id platform_id;
     cl_device_id device_id;
@@ -252,7 +249,6 @@ clu_kernel_t * clu_kernel_newa(clu_env_t * env,
                                const char * kernel_name,
                                const char * argument_string);
 
-void clu_kernel_destroy(clu_kernel_t * kern);
 
 
 /* replacement for the bussy-waiting clWaitForEvents

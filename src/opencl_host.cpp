@@ -23,8 +23,55 @@ struct OpenClBuffers {
     std::unique_ptr<Block> head;
 };
 
-OpenClBuffers *dw_cl_buffers_new() { return new(std::nothrow) OpenClBuffers; }
-void dw_cl_buffers_free(OpenClBuffers *pool) { delete pool; }
+struct OpenClContext {
+    struct Kernel {
+        clu_kernel_t pair{};
+        std::unique_ptr<Kernel> next;
+        ~Kernel() {
+            if(pair.kernel) clReleaseKernel(pair.kernel);
+            if(pair.program) clReleaseProgram(pair.program);
+        }
+    };
+    cl_context context;
+    cl_command_queue queue=nullptr;
+    OpenClBuffers buffers;
+    std::unique_ptr<Kernel> kernels;
+    explicit OpenClContext(cl_context c):context(c) {}
+    ~OpenClContext() {
+        // Finish pending uses before releasing dependent objects.
+        if(queue) clFinish(queue);
+        kernels.reset();
+        buffers.head.reset();
+        if(queue) clReleaseCommandQueue(queue);
+        clReleaseContext(context);
+    }
+};
+
+OpenClContext *dw_cl_adopt(cl_context c,cl_device_id device,cl_command_queue *queue,
+                           OpenClBuffers **buffers,cl_int *error)
+{
+    std::unique_ptr<OpenClContext> owner(new(std::nothrow) OpenClContext(c));
+    if(!owner) {
+        clReleaseContext(c);
+        *error=CL_OUT_OF_HOST_MEMORY;
+        return nullptr;
+    }
+    owner->queue=clCreateCommandQueue(c,device,0,error);
+    if(!owner->queue) return nullptr;
+    *queue=owner->queue;
+    *buffers=&owner->buffers;
+    return owner.release();
+}
+
+clu_kernel_t *dw_cl_kernel(OpenClContext *owner)
+{
+    auto *node=new(std::nothrow) OpenClContext::Kernel;
+    if(!node) return nullptr;
+    node->next=std::move(owner->kernels);
+    owner->kernels.reset(node);
+    return &node->pair;
+}
+void dw_cl_close(OpenClContext *owner) { delete owner; }
 
 cl_mem dw_cl_buffer(OpenClBuffers *pool,cl_context context,cl_mem_flags flags,
                     size_t bytes,void *host,cl_int *error)
