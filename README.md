@@ -288,8 +288,41 @@ PSF cache and assembly so a resident result remains valid until consumed.
 
 Legacy SHB returns the previous estimate. For a fixed count, compare
 `--cuda-latest --iter N` with explicit CPU SHB at N+1 iterations. Check
-both odd and even counts to catch swapped output buffers. OpenCL continues
-to use its separate C methods.
+both odd and even counts to catch swapped output buffers. See the
+[output convention draft](ITERATION_OUTPUT.md) for proposed future flags.
+
+### OpenCL execution
+
+Both OpenCL paths use the same C++ session loop, momentum schedule,
+convergence monitor and diagnostic ordering as the CPU and CUDA engines.
+The [OpenCL adapter](src/opencl_iteration.h) preserves backend-specific
+numerics, including the historical uncapped OpenCL momentum and background
+defaults. The C kernels remain distinct:
+
+- `--method shbcl` keeps the estimates on the host and offloads FFT work.
+- `--method shbcl2` keeps the estimates on the device. The default
+  I-divergence reduction runs there. Requesting MSE downloads the prediction
+  and observation for the host calculation. Dumps and TSV also cost transfers.
+- `--gpu` probes CUDA, then an available OpenCL GPU with a working compiler
+  and queue, then CPU. `--cldevice n` bypasses CUDA in automatic mode.
+  Explicit methods do not silently change backend after a failure.
+
+[OpenClContext](src/opencl_host.cpp) owns the queue, kernel/program pairs,
+typed buffer pool and initialized VkFFT application. Each run retains at
+most one live OpenCL environment. Reuse requires the same device, input
+shape and work shape; `DW_DISABLE_CL_REUSE=1` forces rebuilding for comparison.
+The device's maximum allocation is a per-buffer bound, not available VRAM.
+If weighted shbcl2 planning fails to allocate, one retry uses smooth FFT
+sizes. The retry is logged and never changes a circular grid. This does
+not implement CUDA's automatic memory or tile optimizer for OpenCL.
+
+With an OpenCL GPU and libtiff development headers, run
+`bash util/check_opencl.sh /path/to/deconlynx` in a native POSIX build.
+For full-volume comparison, compile `util/compare_shb.c` with libtiff and
+libm. Pass the reference first. It rejects dimension and nonfinite-value
+errors and reports relative L2 and maximum absolute voxel difference.
+See [Phase 5B validation](PHASE5B.md) for the measured grids, timing
+limitations and numerical results.
 
 Run the host policy tests without CUDA:
 
