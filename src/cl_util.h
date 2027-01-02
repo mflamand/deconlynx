@@ -88,6 +88,7 @@ typedef struct{
     int prefer_inplace;
 #ifdef VKFFT
     VkFFTApplication vkfft_app;
+    int plan_ready;
 #else
     int clFFT_loaded;
     clfftSetupData fftSetup;
@@ -137,9 +138,9 @@ int clu_probe(int requested, int gpu_only);
  * the size M x N x P is the size of the original image
  * without padding for Berteros method
  */
-void clu_prepare_kernels(clu_env_t * clu,
-                         size_t wM, size_t wN, size_t wP,
-                         size_t M, size_t N, size_t P);
+int clu_prepare_kernels(clu_env_t * clu,
+                        size_t M, size_t N, size_t P,
+                        size_t wM, size_t wN, size_t wP);
 
 /* Tear down what is crated with clu_new */
 void clu_destroy(clu_env_t * );

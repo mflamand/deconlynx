@@ -187,6 +187,7 @@ float * deconvolve_shb_cl2(float * restrict im,
 
     if(s->nIter == 0)
     {
+        fim_tiff_destroy(ftif);
         fim_free(psf);
         return fim_copy(im, M*N*P);
     }
@@ -253,7 +254,26 @@ float * deconvolve_shb_cl2(float * restrict im,
         }
     }
 
-    /* Total number of pixels */
+    // Large prime factors can require more VkFFT scratch than the device
+    // allows. Change only a failed weighted plan, never the circular period.
+    clu_env_t *clu=clu_new(s->verbosity,s->cl_device);
+    if(!clu_prepare_kernels(clu,M,N,P,wM,wN,wP)) {
+        clu_destroy(clu);
+        if(!s->borderQuality) {
+            fprintf(stderr,"VkFFT allocation failed on circular grid; try tiling.\n");
+            exit(EXIT_FAILURE);
+        }
+        wM=clu_next_fft_size(wM);
+        wN=clu_next_fft_size(wN);
+        wP=clu_next_fft_size(wP);
+        fprintf(s->log,"VkFFT allocation failed; retrying smooth weighted grid\n");
+        clu=clu_new(s->verbosity,s->cl_device);
+        if(!clu_prepare_kernels(clu,M,N,P,wM,wN,wP)) {
+            clu_destroy(clu);
+            fprintf(stderr,"VkFFT allocation failed; try smaller tiles.\n");
+            exit(EXIT_FAILURE);
+        }
+    }
     const size_t wMNP = wM*wN*wP;
 
     if(s->verbosity > 0)
@@ -266,10 +286,6 @@ float * deconvolve_shb_cl2(float * restrict im,
                wM, wN, wP);
     }
 
-    /* Set up the OpenCL environment */
-    clu_env_t * clu = clu_new(s->verbosity, s->cl_device);
-    /* Set up the kernels defined in this function */
-    clu_prepare_kernels(clu, M, N, P, wM, wN, wP);
 
 
 
@@ -488,6 +504,7 @@ float * deconvolve_shb_cl2(float * restrict im,
         /* Insert the psf into the bigger Z */
         fim_insert(im_full, wM, wN, wP,
                    im_lp, M, N, P);
+        fim_free(im_lp);
         x_gpu = fimcl_new(clu, fimcl_real, im_full, wM, wN, wP);
         xp_gpu = fimcl_copy(x_gpu);
         fim_free(im_full);

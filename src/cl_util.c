@@ -1394,7 +1394,7 @@ clu_env_t * clu_new(int verbose, int cl_device)
     return env;
 }
 
-void clu_prepare_kernels(clu_env_t * clu,
+int clu_prepare_kernels(clu_env_t * clu,
                          size_t M, size_t N, size_t P,
                          size_t wM, size_t wN, size_t wP)
 {
@@ -1667,6 +1667,14 @@ void clu_prepare_kernels(clu_env_t * clu,
     }
 
     VkFFTResult resFFT = initializeVkFFT(&clu->vkfft_app, configuration);
+    // Failed plans do not own a usable application. Permit one fresh
+    // weighted-grid attempt before any image data have been uploaded.
+    if(resFFT==VKFFT_ERROR_FAILED_TO_ALLOCATE) {
+        free(configuration.loadApplicationString);
+        free(vkfft_cache_file_name);
+        return 0;
+    }
+    clu->plan_ready=(resFFT==0);
     if(resFFT != 0)
     {
         fprintf(stderr, "\n"
@@ -1714,7 +1722,7 @@ void clu_prepare_kernels(clu_env_t * clu,
     free(vkfft_cache_file_name);
 #endif
 
-    return;
+    return 1;
 }
 
 void clu_destroy(clu_env_t * clu)
@@ -1729,7 +1737,7 @@ void clu_destroy(clu_env_t * clu)
     {
         printf("Clearing up VkFFT\n");
     }
-    deleteVkFFT(&clu->vkfft_app);
+    if(clu->plan_ready) deleteVkFFT(&clu->vkfft_app);
 #else
     /* Release clFFT library. */
     if(clu->clFFT_loaded)

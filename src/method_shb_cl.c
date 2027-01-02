@@ -36,8 +36,9 @@ fimcl_t  * initial_guess_cl(clu_env_t * clu,
     here();
     fimcl_sync(gOne);
     here();
-    free(one);
+    fim_free(one);
     fimcl_t * gfOne = fimcl_fft(gOne);
+    fimcl_free(gOne); // The out-of-place transform borrows its input.
 
     return gfOne;
 }
@@ -72,7 +73,8 @@ float * deconvolve_shb_cl(float * restrict im,
 
     if(s->nIter == 0)
     {
-        free(psf);
+        fim_tiff_destroy(ftif);
+        fim_free(psf);
         return fim_copy(im, M*N*P);
     }
 
@@ -142,7 +144,11 @@ float * deconvolve_shb_cl(float * restrict im,
     wM = clu_next_fft_size(wM);
     wN = clu_next_fft_size(wN);
     wP = clu_next_fft_size(wP);
-    clu_prepare_kernels(clu, wM, wN, wP, M, N, P);
+    // The compiled FFT must use the expanded grid, not the input dimensions.
+    if(!clu_prepare_kernels(clu, M, N, P, wM, wN, wP)) {
+        clu_destroy(clu);
+        exit(EXIT_FAILURE);
+    }
 
     /* Total number of pixels */
     size_t wMNP = wM*wN*wP;
@@ -173,7 +179,7 @@ float * deconvolve_shb_cl(float * restrict im,
     fim_insert(Z, wM, wN, wP,
                psf, pM, pN, pP);
 
-    free(psf);
+    fim_free(psf);
 
     /* Shift the PSF so that the mid is at (0,0,0) */
     int64_t midM, midN, midP = -1;
@@ -200,7 +206,7 @@ float * deconvolve_shb_cl(float * restrict im,
     fimcl_t * clfftPSF = fimcl_fft(_clfftPSF);
     fimcl_free(_clfftPSF);
 
-    free(Z);
+    fim_free(Z);
 
     putdot(s);
 
@@ -218,6 +224,7 @@ float * deconvolve_shb_cl(float * restrict im,
         clfftOne = NULL; // freed already
         here();
         float * clP1 = fimcl_download(gclP1);
+        fimcl_free(gclP1);
         here();
         //fim_tiff_write_float("P1.tif", P1, NULL, wM, wN, wP);
         //fim_tiff_write_float("P2.tif", clP1, NULL, wM, wN, wP);
@@ -265,7 +272,7 @@ float * deconvolve_shb_cl(float * restrict im,
                     fim_tiff_write(ftif, outname, temp, NULL, M, N, P);
                 }
                 free(outname);
-                free(temp);
+                fim_free(temp);
             }
         }
 
@@ -305,7 +312,7 @@ float * deconvolve_shb_cl(float * restrict im,
             M, N, P, // Original size
             s);
 
-        free(p); // i.e. p
+        fim_free(p); // i.e. p
 
         dw_iterator_set_error(it, err);
         if(1){
@@ -344,7 +351,7 @@ float * deconvolve_shb_cl(float * restrict im,
 
     if(xp != NULL)
     {
-        free(xp);
+        fim_free(xp);
     }
 
     if(s->verbosity > 0) {
@@ -353,7 +360,7 @@ float * deconvolve_shb_cl(float * restrict im,
 
     if(W != NULL)
     {
-        free(W); /* Allocated as P1 */
+        fim_free(W); /* Allocated as P1 */
     }
 
     fimcl_free(clfftPSF);
@@ -368,7 +375,7 @@ float * deconvolve_shb_cl(float * restrict im,
 
     if(x != NULL)
     {
-        free(x);
+        fim_free(x);
     }
 
     clu_destroy(clu);
@@ -467,7 +474,7 @@ float iter_shb_cl(clu_env_t * clu,
     fimcl_free(_Y);
 
     clFinish(Y->clu->command_queue);
-    free(y);
+    fim_free(y);
     fimcl_t * gx = fimcl_convolve_conj(Y, cK, CLU_KEEP_2ND); // TODO
     here();
     float * x = fimcl_download(gx);
