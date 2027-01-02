@@ -1338,6 +1338,17 @@ int clu_probe(int requested,int gpu_only)
     return find_device(requested,gpu_only,NULL);
 }
 
+#ifdef VKFFT
+// Resolve the same physical device as clu_new without creating a throwaway
+// context or compiling a plan just to look up the preferred grid.
+int clu_grid_cache(const ClGridRequest *request,ClGridAction action)
+{
+    clu_env_t selected={0};
+    if(request->device<0 || find_device(request->device,0,&selected)<0) return 0;
+    return dw_cl_grid_cache(request,selected.device_id,VkFFTGetVersion(),action);
+}
+#endif
+
 clu_env_t * clu_new(int verbose, int cl_device)
 {
 

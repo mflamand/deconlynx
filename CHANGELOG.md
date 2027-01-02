@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Resident OpenCL
+
+- Remember a successful weighted VkFFT fallback grid across runs to avoid
+  repeating a failed allocation. Set `DW_CL_FFT_CACHE=off` to bypass it.
+
 ### SHB iteration output
 
 - All SHB methods now save the last completed update. Use `--iter 50`

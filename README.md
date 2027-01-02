@@ -313,8 +313,22 @@ most one live OpenCL environment. Reuse requires the same device, input
 shape and work shape; `DW_DISABLE_CL_REUSE=1` forces rebuilding for comparison.
 The device's maximum allocation is a per-buffer bound, not available VRAM.
 If weighted shbcl2 planning fails to allocate, one retry uses smooth FFT
-sizes. The retry is logged and never changes a circular grid. This does
+sizes. After a successful reconstruction, subsequent processes try that
+grid first. Look for `VkFFT grid cache: saved` and `VkFFT grid cache: hit`.
+The cache never changes a circular grid (BQ 0) or hybrid OpenCL. It does
 not implement CUDA's automatic memory or tile optimizer for OpenCL.
+
+The preference is separate from the VkFFT kernel binary. It is scoped to
+the device index, model, memory limits, driver, OpenCL and VkFFT versions,
+boundary quality, input shape and FFT grids. A malformed record is ignored.
+If the preferred plan cannot allocate, it is discarded and the original
+grid is tried. The cache contains no image data or input filenames.
+
+Set `DW_CL_FFT_CACHE` to a directory or `off` to bypass lookup and storage.
+The default is `%LOCALAPPDATA%\Deconwolf\vkfft-grid` on Windows and
+`$XDG_CACHE_HOME/deconwolf/vkfft-grid` (or `~/.cache/deconwolf/vkfft-grid`)
+on Linux. On a machine with a known weighted-grid retry, test separate
+processes using `util/check_vkfft_grid.ps1 -Exe PATH -Image STACK -Psf PSF`.
 
 With an OpenCL GPU and libtiff development headers, run
 `bash util/check_opencl.sh /path/to/deconlynx` in a native POSIX build.

@@ -278,26 +278,51 @@ float * deconvolve_shb_cl2(float * restrict im,
         }
     }
 
-    // Large prime factors can require more VkFFT scratch than the device
-    // allows. Change only a failed weighted plan, never the circular period.
-    clu_env_t *clu=clu_acquire(&s->cl_plan,s->verbosity,s->cl_device,s->log,
-                               M,N,P,wM,wN,wP);
+    clu_env_t *clu=NULL;
+#ifdef VKFFT
+    // Only a weighted transform may change its period. A cache hit skips
+    // the known failing base plan, not the device and buffer limit checks.
+    ClGridRequest grid={{M,N,P},{wM,wN,wP},{0},s->cl_device,s->borderQuality};
+    int cached=0,learn=0;
+    if(s->borderQuality>0) {
+        for(int i=0;i<3;i++) grid.smooth[i]=clu_next_fft_size(grid.base[i]);
+        if(memcmp(grid.base,grid.smooth,sizeof grid.base))
+            cached=clu_grid_cache(&grid,CL_GRID_LOOKUP);
+    }
+    if(cached) {
+        fprintf(s->log,"VkFFT grid cache: hit %zux%zux%zu -> %zux%zux%zu\n",
+                grid.base[0],grid.base[1],grid.base[2],
+                grid.smooth[0],grid.smooth[1],grid.smooth[2]);
+        clu=clu_acquire(&s->cl_plan,s->verbosity,s->cl_device,s->log,
+                        M,N,P,grid.smooth[0],grid.smooth[1],grid.smooth[2]);
+        if(!clu) {
+            clu_grid_cache(&grid,CL_GRID_DROP);
+            fprintf(s->log,"VkFFT grid cache: rejected; trying original grid\n");
+        }
+    }
+#endif
+    if(!clu) clu=clu_acquire(&s->cl_plan,s->verbosity,s->cl_device,s->log,
+                             M,N,P,wM,wN,wP);
+#ifdef VKFFT
+    // At most one attempt per distinct grid, even after a stale hit.
+    if(!clu && !cached && s->borderQuality>0 &&
+       memcmp(grid.base,grid.smooth,sizeof grid.base)) {
+        fprintf(s->log,"VkFFT allocation failed; retrying smooth weighted grid\n");
+        clu=clu_acquire(&s->cl_plan,s->verbosity,s->cl_device,s->log,
+                        M,N,P,grid.smooth[0],grid.smooth[1],grid.smooth[2]);
+        learn=clu!=NULL;
+    }
+#endif
     if(!clu) {
         if(!s->borderQuality) {
             fprintf(stderr,"VkFFT allocation failed on circular grid; try tiling.\n");
             exit(EXIT_FAILURE);
         }
-        wM=clu_next_fft_size(wM);
-        wN=clu_next_fft_size(wN);
-        wP=clu_next_fft_size(wP);
-        fprintf(s->log,"VkFFT allocation failed; retrying smooth weighted grid\n");
-        clu=clu_acquire(&s->cl_plan,s->verbosity,s->cl_device,s->log,
-                        M,N,P,wM,wN,wP);
-        if(!clu) {
-            fprintf(stderr,"VkFFT allocation failed; try smaller tiles.\n");
-            exit(EXIT_FAILURE);
-        }
+        fprintf(stderr,"OpenCL FFT allocation failed; try smaller tiles.\n");
+        exit(EXIT_FAILURE);
     }
+    // Always use the dimensions of the plan that actually succeeded.
+    wM=clu->grid[3]; wN=clu->grid[4]; wP=clu->grid[5];
     const size_t wMNP = wM*wN*wP;
 
     if(s->verbosity > 0)
@@ -585,6 +610,12 @@ float * deconvolve_shb_cl2(float * restrict im,
     here();
 
     // The run retains the environment, not the tile's images.
+#ifdef VKFFT
+    // A planned transform alone is not proof that the entire job fits.
+    if(learn && clu_grid_cache(&grid,CL_GRID_SAVE))
+        fprintf(s->log,"VkFFT grid cache: saved %zux%zux%zu\n",
+                grid.smooth[0],grid.smooth[1],grid.smooth[2]);
+#endif
 
     dw_gettime(&t_deconvolution_end);
     float dt_deconvolution = clockdiff(&t_deconvolution_end,

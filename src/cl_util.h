@@ -147,6 +147,9 @@ int clu_prepare_kernels(clu_env_t * clu,
 /* Tear down what is crated with clu_new */
 void clu_destroy(clu_env_t * );
 void clu_clear(clu_env_t **);
+#ifdef VKFFT
+int clu_grid_cache(const ClGridRequest *,ClGridAction);
+#endif
 clu_env_t *clu_acquire(clu_env_t **,int,int,FILE *,size_t,size_t,size_t,
                        size_t,size_t,size_t);
 

@@ -1,8 +1,85 @@
 #include "opencl_host.h"
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <cstddef>
 #include <memory>
 #include <new>
 #include <utility>
+
+// The saved text must exactly match the current, locally derived choice.
+// A stale, truncated or unrelated file can never supply FFT dimensions.
+int dw_cl_grid_cache(const ClGridRequest *r,cl_device_id dev,int version,
+                     ClGridAction action) try
+{
+    namespace fs=std::filesystem;
+    const char *overrideDir=std::getenv("DW_CL_FFT_CACHE");
+    fs::path dir;
+    if(overrideDir) {
+        if(!*overrideDir || !std::strcmp(overrideDir,"off")) return 0;
+        dir=overrideDir;
+    } else {
+#ifdef _WIN32
+        auto root=std::getenv("LOCALAPPDATA");
+        if(!root || !*root) return 0;
+        dir=fs::path(root)/"Deconwolf"/"vkfft-grid";
+#else
+        auto root=std::getenv("XDG_CACHE_HOME");
+        auto home=std::getenv("HOME");
+        if(root && *root=='/') dir=root;
+        else if(home && *home) dir=fs::path(home)/".cache";
+        else return 0;
+        dir/="deconwolf/vkfft-grid";
+#endif
+    }
+    std::ostringstream key;
+    key.imbue(std::locale::classic());
+    key<<"shbcl2-f32-v1 "<<version<<' '<<r->device<<' '<<r->bq;
+    for(auto field : {CL_DEVICE_VENDOR,CL_DEVICE_NAME,CL_DRIVER_VERSION,CL_DEVICE_VERSION}) {
+        char value[1024]={};
+        if(clGetDeviceInfo(dev,field,sizeof value,value,nullptr)!=CL_SUCCESS) return 0;
+        key<<'\n'<<value;
+    }
+    for(auto field : {CL_DEVICE_GLOBAL_MEM_SIZE,CL_DEVICE_MAX_MEM_ALLOC_SIZE}) {
+        cl_ulong bytes=0;
+        if(clGetDeviceInfo(dev,field,sizeof bytes,&bytes,nullptr)!=CL_SUCCESS) return 0;
+        key<<' '<<bytes;
+    }
+    for(auto shape : {r->image,r->base,r->smooth})
+        key<<'\n'<<shape[0]<<'x'<<shape[1]<<'x'<<shape[2];
+    const std::string record=key.str()+"\n";
+    // A stable short filename; collisions are checked against the full record.
+    std::uint64_t id=14695981039346656037ULL;
+    for(unsigned char byte:record) id=(id^byte)*1099511628211ULL;
+    const auto path=dir/("grid-"+std::to_string(id)+".txt");
+    if(action==CL_GRID_LOOKUP) {
+        std::ifstream in(path,std::ios::binary);
+        std::string data(record.size(),'\0');
+        return in.read(data.data(),data.size()) && data==record && in.peek()==EOF;
+    }
+    if(action==CL_GRID_DROP) return fs::remove(path);
+    // Publish only a complete record. Failure to persist is nonfatal.
+    fs::create_directories(dir);
+    auto temp=path;
+    temp+="."+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".tmp";
+    std::ofstream out(temp,std::ios::binary);
+    if(!out) return 0;
+    out<<record;
+    out.close();
+    std::error_code ec;
+    if(out) fs::rename(temp,path,ec);
+    if(out && !ec) return 1;
+    fs::remove(temp,ec);
+    return 0;
+} catch(...) {
+    // No filesystem or allocation exception may escape through the C ABI.
+    return 0;
+}
 
 // The C kernels borrow cl_mem. The owner releases exactly one reference,
 // including when the containing environment is destroyed before a normal drop.
