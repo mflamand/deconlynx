@@ -128,7 +128,7 @@ float * dw_shb_run(float * restrict im,
     const ShbParameters params={s->bg,s->alphamax,s->positivity,s->metric,
         s->iter_type,s->iter_type==DW_ITER_FIXED?s->nIter:s->maxiter,
         s->err_abs,s->err_rel};
-    dw_iterator_t *it=dw_shb_configure(host->state,&params);
+    dw_shb_configure(host->state,&params);
 
     if(fim_maxAtOrigo(psf, pM, pN, pP) == 0)
     {
@@ -382,33 +382,31 @@ float * dw_shb_run(float * restrict im,
         cK = NULL;
     }
 #endif
-    while(dw_iterator_next(it) >= 0)
+    int index,dump;
+    while((index=dw_shb_next(host->state,s->iterdump,&dump)) >= 0)
     {
-        here();
-        if(s->iterdump > 0){
-            if(it->iter % s->iterdump == 0)
-            {
+        // Dumps describe the pre-update estimate; TSV describes the result.
+        if(dump) {
 #ifdef DW_CUDA
-                if(gpu) dw_shb_snapshot(gpu,x);
+            if(gpu) dw_shb_snapshot(gpu,x);
 #endif
-                float * temp = dw_host_take(host->scratch,
-                    fim_subregion(x,wM,wN,wP,M,N,P),M,N,P);
-                if(s->offset > 0)
-                {
-                    fim_add_scalar(temp, M*N*P, -s->offset);
-                    fim_project_positive(im, M*N*P);
-                }
-                char * outname = gen_iterdump_name(s, it->iter);
-                //printf(" Writing current guess to %s\n", outname);
-                if(s->outFormat == 32)
-                {
-                    fim_tiff_write_float(ftif, outname, temp, NULL, M, N, P);
-                } else {
-                    fim_tiff_write(ftif, outname, temp, NULL, M, N, P);
-                }
-                free(outname);
-                dw_host_reset(host->scratch);
+            float * temp = dw_host_take(host->scratch,
+                fim_subregion(x,wM,wN,wP,M,N,P),M,N,P);
+            if(s->offset > 0)
+            {
+                fim_add_scalar(temp, M*N*P, -s->offset);
+                fim_project_positive(im, M*N*P);
             }
+            char * outname = gen_iterdump_name(s, index);
+            //printf(" Writing current guess to %s\n", outname);
+            if(s->outFormat == 32)
+            {
+                fim_tiff_write_float(ftif, outname, temp, NULL, M, N, P);
+            } else {
+                fim_tiff_write(ftif, outname, temp, NULL, M, N, P);
+            }
+            free(outname);
+            dw_host_reset(host->scratch);
         }
 
         float * p = xp; /* Borrow the previous image for extrapolation. */
@@ -418,14 +416,13 @@ float * dw_shb_run(float * restrict im,
 #ifdef DW_CUDA
         if(gpu)
         {
-            double err = dw_shb_step(gpu,alpha);
+            float err = (float)dw_shb_step(gpu,alpha);
             dw_shb_advance(host,NULL,NULL);
-            dw_iterator_set_error(it,err);
-            dw_iterator_show(it,s);
+            dw_shb_report(host->state,s,err);
             if(s->tsv)
             {
                 dw_shb_snapshot(gpu,x);
-                benchmark_write(s,it->iter,it->error,x,M,N,P,wM,wN,wP);
+                benchmark_write(s,index,err,x,M,N,P,wM,wN,wP);
             }
             continue;
         }
@@ -457,7 +454,6 @@ float * dw_shb_run(float * restrict im,
         /* Take the FFT result only after iter_shb has finished reading p. */
         dw_host_take(host->previous,next,wM,wN,wP);
         dw_shb_advance(host,&x,&xp);
-        dw_iterator_set_error(it, err);
         /* Enforce a priori information about the lowest possible value */
         if(params.positive)
         {
@@ -472,8 +468,8 @@ float * dw_shb_run(float * restrict im,
         }
         here();
         putdot(s);
-        dw_iterator_show(it, s);
-        benchmark_write(s, it->iter, it->error, x, M, N, P, wM, wN, wP);
+        dw_shb_report(host->state,s,err);
+        benchmark_write(s,index,err,x,M,N,P,wM,wN,wP);
 
     } /* End of main loop */
     float *out = NULL;

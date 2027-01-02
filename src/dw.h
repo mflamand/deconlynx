@@ -303,9 +303,6 @@ void benchmark_write(dw_opts * s, int iter, double fMSE, const float * x,
 
 
 dw_iterator_t * dw_iterator_new(const dw_opts *);
-int dw_iterator_next(dw_iterator_t * );
-void dw_iterator_set_error(dw_iterator_t *, float);
-void dw_iterator_show(dw_iterator_t *, const dw_opts *);
 void dw_iterator_free(dw_iterator_t * );
 
 /* Command line interface  */

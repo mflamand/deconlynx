@@ -2,9 +2,31 @@
 #include "host_volume.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 using deconlynx::VolumeShape;
 struct dw_host_volume { deconlynx::HostVolume<float> image; };
+
+// The monitor owns only per-invocation progress and timing, never plans.
+struct IterationMonitor {
+    dw_iterator_t iterator{};
+    int next(int interval,int &dump) {
+        int i=dw_iterator_next(&iterator);
+        dump=i>=0 && interval>0 && i%interval==0;
+        return i;
+    }
+    void report(_dw_opts *options,float error) {
+        dw_iterator_set_error(&iterator,error);
+        dw_iterator_show(&iterator,options);
+    }
+#ifdef DW_CUDA
+    dw_profile *profile=nullptr;
+    void finish(bool readback) {
+        gpu_profile_end(std::exchange(profile,nullptr),readback);
+    }
+    ~IterationMonitor() { if(profile) finish(false); }
+#endif
+};
 
 #ifdef DW_CUDA
 // Per-tile execution borrows the run's plans. The assembly still needs
@@ -12,15 +34,15 @@ struct dw_host_volume { deconlynx::HostVolume<float> image; };
 struct CudaShbEngine {
     ShbCudaConfig job{};
     dw_gpu *gpu=nullptr;
-    dw_profile *profile=nullptr;
+    IterationMonitor *monitor=nullptr;
     ShbParameters params{};
 
     double step(double alpha) {
         return gpu_step(gpu,alpha,params.background,params.positive,
-                        params.metric==DW_METRIC_IDIV,profile);
+                        params.metric==DW_METRIC_IDIV,monitor->profile);
     }
     float *finish(dw_shb_volumes &v,float *&x) {
-        gpu_profile_mark(profile,"iterations");
+        gpu_profile_mark(monitor->profile,"iterations");
         float *out=nullptr;
         const auto &d=job.plan;
         // Iteration diagnostics always use current, but legacy final output
@@ -38,8 +60,7 @@ struct CudaShbEngine {
             std::fprintf(job.log,"CUDA final readback: cropped %zu bytes\n",
                          dw_host_count(job.m,job.n,job.p)*sizeof(float));
         }
-        gpu_profile_end(profile,!job.resident);
-        profile=nullptr;
+        monitor->finish(!job.resident);
         return out;
     }
 };
@@ -50,7 +71,7 @@ struct ShbState {
     CudaShbEngine cuda;
 #endif
     int completed=0;
-    dw_iterator_t iterator{};
+    IterationMonitor monitor;
     ShbParameters parameters{};
     double momentum() const {
         const float limit=parameters.alpha_max;
@@ -74,9 +95,10 @@ CudaShbEngine *dw_shb_start(ShbState *state,const ShbCudaConfig *job,
     engine.job=*job;
     engine.params=state->parameters;
     const auto &d=job->plan;
-    if(job->profiling) engine.profile=gpu_profile_begin(job->log);
+    engine.monitor=&state->monitor;
+    if(job->profiling) state->monitor.profile=gpu_profile_begin(job->log);
     engine.gpu=gpu_start(job->m,job->n,job->p,d.a,d.b,d.c,im,x,flat,
-        d.weighted,spectrum,key,hit,job->plans,job->log,engine.profile,d.layout);
+        d.weighted,spectrum,key,hit,job->plans,job->log,state->monitor.profile,d.layout);
     return &engine;
 }
 double dw_shb_step(CudaShbEngine *engine,double alpha) { return engine->step(alpha); }
@@ -137,12 +159,21 @@ float *dw_host_take(dw_host_volume *slot,float *owned,int64_t m,int64_t n,int64_
 float *dw_host_release(dw_host_volume *slot) { return slot->image.release(); }
 void dw_host_reset(dw_host_volume *slot) { slot->image.reset(); }
 
-dw_iterator_t *dw_shb_configure(ShbState *state,const ShbParameters *p)
+void dw_shb_configure(ShbState *state,const ShbParameters *p)
 {
     // Same initial history as dw_iterator_new, without a heap allocation.
     state->parameters=*p;
-    state->iterator={1,1,-1,p->limit,p->relative,p->absolute,p->stop};
-    return &state->iterator;
+    state->monitor.iterator={1,1,-1,p->limit,p->relative,p->absolute,p->stop};
+}
+
+int dw_shb_next(ShbState *state,int interval,int *dump)
+{
+    return state->monitor.next(interval,*dump);
+}
+
+void dw_shb_report(ShbState *state,_dw_opts *options,float error)
+{
+    state->monitor.report(options,error);
 }
 
 double dw_shb_alpha(const ShbState *state)

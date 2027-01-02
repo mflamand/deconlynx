@@ -21,6 +21,18 @@ typedef struct{
     dw_iter_type itertype; /* Stop condition class */
 } dw_iterator_t;
 
+/* Reuse the original stopping arithmetic and log formatting across solvers. */
+struct _dw_opts;
+#ifdef __cplusplus
+extern "C" {
+#endif
+int dw_iterator_next(dw_iterator_t *);
+void dw_iterator_set_error(dw_iterator_t *,float);
+void dw_iterator_show(dw_iterator_t *,const struct _dw_opts *);
+#ifdef __cplusplus
+}
+#endif
+
 typedef struct {
     float background,alpha_max;
     int positive;
