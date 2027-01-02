@@ -43,4 +43,18 @@ int main() {
     assert(!cache.find(key));
     for(int i=0;i<=128;i++){different=key; different.device=i; cache.store(different,candidate);}
     assert(!cache.find(key) && cache.find(different));
+    dw_tile_plan state{2048,2048,39,1024,192,4,671089640};
+    TilePlan tiles(state);
+    assert(!tiles.repeat(1216,1216));
+    tiles.measure(1216,1216,1000,3);
+    assert(!TilePlan::fits(state));
+    for(int i=0;i<3;++i) assert(tiles.repeat(1216,1216));
+    assert(state.score==12 && state.unique==1 && state.peak==1000);
+    assert(TilePlan::resident(state));
+    --state.budget;
+    assert(TilePlan::fits(state) && !TilePlan::resident(state));
+    dw_tile_plan edge{2304,2304,39,1152,192,2,1000};
+    TilePlan(edge).measure(12,13,400,1);
+    TilePlan(edge).measure(13,12,1001,0);
+    assert(edge.untimed && edge.peak==1001 && !TilePlan::fits(edge));
 }

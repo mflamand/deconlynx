@@ -1,4 +1,5 @@
 #pragma once
+#include "tile_plan.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>

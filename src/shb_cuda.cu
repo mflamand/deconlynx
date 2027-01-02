@@ -75,6 +75,7 @@ using deconlynx::GpuMemoryPlan;
 using deconlynx::FftCandidate;
 using deconlynx::FftPlanner;
 using deconlynx::FftPlanCache;
+using deconlynx::TilePlan;
 using WeightPlan=GpuMemoryPlan::Weights;
 using Budget=GpuMemoryPlan::Budget;
 static_assert(sizeof(unsigned)==WeightPlan::word && sizeof(float)==WeightPlan::word);
@@ -392,6 +393,19 @@ struct dw_gpu_plans {
 };
 
 // Keep the C handle opaque and independent of the replaceable FFT workspace.
+int gpu_tile_repeat(dw_tile_plan *plan,int64_t x,int64_t y)
+{
+    return TilePlan(*plan).repeat(x,y);
+}
+void gpu_tile_measure(dw_tile_plan *plan,int64_t x,int64_t y,size_t bytes,double ms)
+{
+    TilePlan(*plan).measure(x,y,bytes,ms);
+}
+int gpu_tiles_fit(const dw_tile_plan *plan)
+{
+    return TilePlan::fits(*plan);
+}
+
 struct dw_assembly {
     int device;
     deconlynx::GpuAssembly accumulator;

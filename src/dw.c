@@ -2169,19 +2169,15 @@ static dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i6
 {
     if(s->nIter==0 || s->fulldump || s->onetile || getenv("DW_DISABLE_CUDA_CROP") ||
        getenv("DW_DISABLE_CUDA_ASSEMBLY")) return NULL;
-    size_t budget=dw_cuda_budget(gpu_free_bytes()),peak=0;
-    i64 shapes[32][2];
-    int count=0,bq=s->borderQuality;
+    size_t budget=dw_cuda_budget(gpu_free_bytes());
+    dw_tile_plan plan={T->M,T->N,T->P,T->maxSize,T->overlap,T->nTiles,budget};
+    int bq=s->borderQuality;
     for(int i=0;i<T->nTiles;i++){
         tile *t=T->tiles[i];
         i64 m=t->xsize[0],n=t->xsize[1],p=T->P;
         if(t->xpos[4]!=0 || t->xsize[2]!=p) return NULL;
-        int seen=0;
-        for(int j=0;j<count;j++)
-            if(shapes[j][0]==m && shapes[j][1]==n) seen=1;
-        if(seen) continue;
-        if(count==32) return NULL;
-        shapes[count][0]=m; shapes[count++][1]=n;
+        if(gpu_tile_repeat(&plan,m,n)) continue;
+        if(plan.unique==32) return NULL;
         i64 u=pM,v=pN,w=pP;
         if(!fits_global_psf(m,n,p,u,v,w,bq)){
             dw_opts quiet=*s;
@@ -2192,8 +2188,8 @@ static dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i6
         }
         i64 a=expanded_dim(m,u,bq),b=expanded_dim(n,v,bq),c=expanded_dim(p,w,bq);
         size_t need;
+        double ms=0;
         if(s->cuda_fft_auto && bq>0){
-            double ms=0;
             need=gpu_choose_grid(&s->cuda_choices,&s->cuda_plans,m,n,p,&a,&b,&c,
                                  bq,budget,&ms,s->log,NULL);
             if(ms<=0) return NULL;
@@ -2201,11 +2197,12 @@ static dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i6
             need=gpu_fixed_grid(NULL,m,n,p,a,b,c,bq>0,budget,NULL);
         }
         if(need>=budget) return NULL;
-        if(need>peak) peak=need;
+        gpu_tile_measure(&plan,m,n,need,ms);
     }
+    if(!gpu_tiles_fit(&plan)) return NULL;
     // Keep the accumulator charged against the job cap for all cached
     // and newly planned tiles. Disk fallback leaves the cap unchanged.
-    dw_assembly *acc=gpu_plan_assembly(T->M,T->N,T->P,budget,peak,
+    dw_assembly *acc=gpu_plan_assembly(T->M,T->N,T->P,budget,plan.peak,
                                        &s->cuda_layout_budget,s->log);
     if(acc){
         for(int i=0;i<T->nTiles;i++)
@@ -2950,20 +2947,10 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,float *psf,
         }
         if(((M+side-1)/side)*((N+side-1)/side)>65536) break;
         tiling *layout=tiling_create(M,N,P,side,s->tiling_padding);
-        size_t peak=0;
-        i64 shapes[32][2];
-        double costs[32]={0}, score=0;
-        int timed=1;
-        int count=0;
+        dw_tile_plan plan={M,N,P,(int)side,s->tiling_padding,layout->nTiles,budget};
         for(int t=0;t<layout->nTiles;t++){
             i64 m=layout->tiles[t]->xsize[0], n=layout->tiles[t]->xsize[1];
-            int seen=0;
-            for(int j=0;j<count;j++)
-                if(shapes[j][0]==m && shapes[j][1]==n){
-                    // Repeated tiles share plans, not the iteration work.
-                    score+=costs[j]; seen=1; break;
-                }
-            if(seen) continue;
+            if(gpu_tile_repeat(&plan,m,n)) continue;
             i64 u=pM,v=pN,w=pP;
             if(parts>1 && !fits_global_psf(m,n,P,u,v,w,bq)){
                 dw_opts quiet=*s;
@@ -3009,24 +2996,21 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,float *psf,
                                : gpu_fixed_grid(NULL,m,n,P,a,b,c,1,budget,NULL);
                 }
             }
-            if(count<32){
-                shapes[count][0]=m; shapes[count][1]=n; costs[count++]=ms;
-            }
-            if(ms<=0) timed=0;
-            score+=ms;
-            if(need>peak) peak=need;
-            if(peak>budget) break;
+            gpu_tile_measure(&plan,m,n,need,ms);
+            if(plan.peak>budget) break;
         }
         int tiles=layout->nTiles;
         tiling_free(layout);
         free(layout);
-        if(peak>budget){
+        if(!gpu_tiles_fit(&plan)){
             fprintf(s->log,"CUDA rejected %d tile(s): over budget or unsupported FFT\n",tiles);
             continue;
         }
         // Increasing divisions cannot decrease tile count. Stop at the
         // first fit: FFT pair time ignores seams, overlap and host I/O.
-        if(!timed) score=0;
+        const int timed=!plan.untimed;
+        const double score=timed?plan.score:0;
+        const size_t peak=plan.peak;
         if(joint) fprintf(s->log,"CUDA joint trial: %d tile(s), %zu MiB peak, %.4f ms FFT/update%s\n",
                           tiles,(peak+mib-1)/mib,2*score,timed?"":" (untimed fallback)");
         char msg[256];

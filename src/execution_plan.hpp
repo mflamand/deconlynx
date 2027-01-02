@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu_memory_plan.hpp"
+#include "tile_plan.h"
 #include <vector>
 
 namespace deconlynx {
@@ -169,6 +170,41 @@ public:
         if(!value.timed()) return;
         if(auto old=find(k)) *old=value;
         else entries[next++%128]={k,value};
+    }
+};
+// All tiles have the same depth. A repeated XY shape contributes another
+// iteration cost but never a second allocation. Shapes beyond the small
+// cache are remeasured rather than silently omitted from the peak.
+class TilePlan {
+    dw_tile_plan &p;
+public:
+    explicit TilePlan(dw_tile_plan &state):p(state) {}
+    bool repeat(std::int64_t x,std::int64_t y) {
+        for(int i=0;i<p.unique;++i){
+            const auto &shape=p.shapes[i];
+            if(shape.x==x && shape.y==y){
+                ++p.visited;
+                p.score+=shape.ms;
+                return true;
+            }
+        }
+        return false;
+    }
+    void measure(std::int64_t x,std::int64_t y,std::size_t bytes,double ms) {
+        if(p.unique<32) p.shapes[p.unique++]={x,y,ms};
+        ++p.visited;
+        if(ms<=0) p.untimed=1;
+        p.score+=ms;
+        if(bytes>p.peak) p.peak=bytes;
+    }
+    static bool fits(const dw_tile_plan &state) {
+        return state.width>0 && state.height>0 && state.depth>0 && state.side>0 &&
+               state.overlap>=0 && state.tiles>0 && state.visited==state.tiles &&
+               state.peak && GpuMemoryPlan::Budget{state.budget}.fits(state.peak);
+    }
+    static bool resident(const dw_tile_plan &state) {
+        const GpuMemoryPlan::Assembly output{state.width,state.height,state.depth};
+        return fits(state) && GpuMemoryPlan::Budget{state.budget}.fits(state.peak,output.bytes());
     }
 };
 } // namespace deconlynx
