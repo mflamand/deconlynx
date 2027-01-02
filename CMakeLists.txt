@@ -85,6 +85,7 @@ set(dw_SOURCES
   src/deconwolf_cli.c
   src/cli_identity.cpp
   src/shb_host.cpp
+  src/pipeline.cpp
   src/dw.c
   src/dw_background.c
   src/dw_dots.c

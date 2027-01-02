@@ -42,6 +42,7 @@
 #include "fim_tiff.h"
 #include "fft.h"
 #include "tiling.h"
+#include "pipeline_internal.h"
 #ifdef DW_CUDA
 #include "shb_cuda.h"
 #endif
@@ -488,7 +489,7 @@ void dw_opts_free(dw_opts ** sp)
     free(s->flatfieldFile);
     free(s->prefix);
     free(s->commandline);
-    free(s->ref);
+    fim_free(s->ref); // fim_imread uses aligned allocations on Windows.
     free(s->refFile);
     free(s->tsvFile);
     if(s->tsv != NULL)
@@ -2112,7 +2113,7 @@ float * psf_autocrop(float * psf, int64_t * pM, int64_t * pN, int64_t * pP,  // 
 
 
 // File I/O and tiling are host work, outside the CUDA event timeline.
-static void profile_host(dw_opts *s, struct timespec *start, const char *phase)
+void profile_host(dw_opts *s, struct timespec *start, const char *phase)
 {
     if(!s->cuda_profile || s->method!=DW_METHOD_SHBCUDA) return;
     struct timespec now;
@@ -3058,23 +3059,13 @@ int dw_run(dw_opts * s)
     ftif_t * ftif = fim_tiff_new(stdout, s->verbosity);
 
     int64_t M = 0, N = 0, P = 0;
-    if(s->imFile != NULL)
-    {
-        if(fim_imread_size(s->imFile, &M, &N, &P))
-        {
-            printf("fim_imread_size failed to open %s\n", s->imFile);
-            s->tiling_padding=original_padding;
-            return -1;
-        } else {
-            if(s->verbosity > 3)
-            {
-                printf("Got image info from %s\n", s->imFile);
-            }
-        }
-    } else {
-        M = s->input_image_size.M;
-        N = s->input_image_size.N;
-        P = s->input_image_size.P;
+    ImageSource *source=dw_source_open(s,&M,&N,&P);
+    if(!source) {
+        fprintf(stderr,"Invalid image source: %s\n",s->imFile?s->imFile:"buffer");
+        fim_tiff_destroy(ftif);
+        s->tiling_padding=original_padding;
+        dcw_close_log(s);
+        return -1;
     }
 
     if(s->verbosity > 1)
@@ -3108,94 +3099,12 @@ int dw_run(dw_opts * s)
     }
 
     float * im = NULL;
-    ttags * T = ttags_new();
-
     if(tiling == 0)
     {
-        if(s->imFile != NULL)
-        {
-            if(s->verbosity > 0 )
-            {
-                printf("Reading %s\n", s->imFile);
-            }
-
-            profile_host(s,&profile_stamp,NULL);
-            im = fim_imread(s->imFile, T, &M, &N, &P, s->verbosity);
-            profile_host(s,&profile_stamp,"input");
-            if(im == NULL)
-            {
-                fprintf(stderr, "Failed to open %s\n", s->imFile);
-                exit(EXIT_FAILURE);
-            }
-
-            if(s->verbosity > 4)
-            {
-                if(M > 9)
-                {
-                    printf("image data: ");
-                    for(size_t kk = 0; kk<10; kk++)
-                    {
-                        printf("%f ", im[kk]);
-                    }
-                    printf("\n");
-                }
-                printf("Done reading\n"); fflush(stdout);
-            }
-        }
-
-        if(s->input_image != NULL)
-        {
-            im = fim_malloc(M*N*P*sizeof(float));
-            memcpy(im, s->input_image, M*N*P*sizeof(float));
-        }
-
-        if(s->auto_zcrop > 0)
-        {
-            if(s->verbosity > 0)
-            {
-                printf("Cropping the image to %" PRId64 " x %" PRId64 " x %d\n",
-                       M, N, s->auto_zcrop);
-            }
-            float * zim = fim_auto_zcrop(im, M, N, P, s->auto_zcrop);
-            if(zim == NULL)
-            {
-                fprintf(stderr,
-                        "Automatic cropping failed\n");
-                exit(EXIT_FAILURE);
-            }
-            fim_free(im);
-            im = zim;
-            P = s->auto_zcrop;
-
-        }
-
-        if(s->zcrop > 0)
-        {
-            if(2*s->zcrop > P)
-            {
-                fprintf(stderr, "Impossible to remove 2x%d planes from an image with %zu planes\n",
-                        s->zcrop, P);
-            }
-            if(s->verbosity > 0)
-            {
-                printf("Removing %d planes from the top and bottom of the image\n",
-                       s->zcrop);
-            }
-            float * zim = fim_zcrop(im, M, N, P, (size_t )s->zcrop);
-            if(zim == NULL)
-            {
-                fprintf(stderr,
-                        "Automatic cropping failed\n");
-                exit(EXIT_FAILURE);
-            }
-            fim_free(im);
-            im = zim;
-            P = P - 2*s->zcrop;
-            if(s->verbosity > 0)
-            {
-                printf("New image size: [%" PRId64 "x %" PRId64 "x %" PRId64 "]\n",
-                       M, N, P);
-            }
+        im=dw_source_read(source,&P);
+        if(!im) {
+            fprintf(stderr,"Image read or Z crop failed\n");
+            exit(EXIT_FAILURE);
         }
 
 
@@ -3250,14 +3159,7 @@ int dw_run(dw_opts * s)
 
     }
 
-    // Set up the string for the TIFFTAG_SOFTWARE
-    char * swstring = malloc(1024);
-    assert(swstring != NULL);
-    sprintf(swstring, "deconwolf %s", deconwolf_version);
-    ttags_set_software(ftif, T, swstring);
-    free(swstring);
-
-    // fim_tiff_write("identity.tif", im, M, N, P);
+    ttags *T=dw_source_tags(source,ftif);
 
     if(!psf) psf=prepare_psf(s,M,N,P,&pM,&pN,&pP);
 #ifdef DW_CUDA
@@ -3391,7 +3293,7 @@ int dw_run(dw_opts * s)
 
     }
 
-    ttags_free(&T);
+    dw_source_close(source);
 
     s->tiling_padding=original_padding;
 #ifdef OPENCL
