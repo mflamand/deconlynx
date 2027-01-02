@@ -57,6 +57,24 @@ struct GpuMemoryPlan {
         }
     };
     constexpr Weights weights() const noexcept { return {fft.real.volume()}; }
+
+    // Both modes reuse the same cuFFT plans. A separate work image adds
+    // exactly one padded FP32 volume to the shared-mode estimate.
+    enum Work { AUTO_WORK, SEPARATE_WORK, SHARED_WORK };
+    struct Workspace {
+        std::size_t compact,extra;
+        constexpr std::size_t bytes(bool shared) const noexcept {
+            return shared?compact:add(compact,extra);
+        }
+        static constexpr bool allowed(Work mode,bool shared) noexcept {
+            return mode==AUTO_WORK || shared==(mode==SHARED_WORK);
+        }
+        // Fixed grids prefer separate storage; timed grids compare both.
+        constexpr std::size_t select(Work mode,std::size_t limit,bool &shared) const noexcept {
+            shared=mode==SHARED_WORK || bytes(false)==SIZE_MAX || bytes(false)>limit;
+            return allowed(mode,shared) && bytes(shared)<=limit?bytes(shared):SIZE_MAX;
+        }
+    };
     constexpr std::size_t dense_psf() const noexcept {
         return fft.spectrum_bytes();
     }

@@ -199,7 +199,11 @@ size_t gpu_free_bytes(void)
 
 // FftLayout accounts for dense storage; compression policies below
 // replace only the corresponding dense terms with their measured sizes.
-enum work_policy { AUTO_WORK, SEPARATE_WORK, SHARED_WORK };
+using work_policy=GpuMemoryPlan::Work;
+using WorkOptions=GpuMemoryPlan::Workspace;
+constexpr auto AUTO_WORK=GpuMemoryPlan::AUTO_WORK;
+constexpr auto SEPARATE_WORK=GpuMemoryPlan::SEPARATE_WORK;
+constexpr auto SHARED_WORK=GpuMemoryPlan::SHARED_WORK;
 // The C caller passes this opaque layout token back to gpu_start.
 constexpr int shared_bit=1, packed_bit=2, group_size=WeightPlan::group_size;
 enum weight_policy { AUTO_WEIGHTS, DENSE_WEIGHTS, PACKED_WEIGHTS };
@@ -567,7 +571,7 @@ size_t gpu_fixed_grid(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
             auto g=old->workspace.view();
             if(old->workspace.matches(device,a,b,c) &&
                bool(g->weight)==bool(weighted) &&
-               (mode==AUTO_WORK || bool(g->row_extra)==(mode==SHARED_WORK))){
+               WorkOptions::allowed(mode,bool(g->row_extra))){
                 *shared=(g->row_extra!=0) | (g->packed?packed_bit:0);
                 // An ordinary cached tile can be repacked for a different
                 // PSF. Only a resident PSF trial guarantees measured bytes.
@@ -584,11 +588,12 @@ size_t gpu_fixed_grid(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
         if(weighted && (packed ? weight_mode()==DENSE_WEIGHTS : weight_mode()==PACKED_WEIGHTS)) continue;
         size_t bytes=compact_required(m,n,p,a,b,c,weighted,limit,packed);
         if(bytes==SIZE_MAX || bytes>limit) continue;
-        size_t extra=sizeof(float)*size_t(a)*b*c;
-        bool compact=mode==SHARED_WORK || extra>limit-bytes;
-        if(compact && mode==SEPARATE_WORK) continue;
+        bool compact=false;
+        const WorkOptions options{bytes,grid::from(a,b,c).bytes<float>()};
+        bytes=options.select(mode,limit,compact);
+        if(bytes==SIZE_MAX) continue;
         if(shared) *shared=int(compact) | (packed?packed_bit:0);
-        return compact?bytes:bytes+extra;
+        return bytes;
     }
     return SIZE_MAX;
 }
@@ -833,7 +838,7 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
     fft_disk disk(**cache,device,bq,input,base,mode,packed);
     bool original_shared=false;
     auto allowed=[&](bool compact){
-        return mode==AUTO_WORK || compact==(mode==SHARED_WORK);
+        return WorkOptions::allowed(mode,compact);
     };
     size_t winner=0,next_limit=SIZE_MAX;
     double saved_ms=0;
@@ -845,9 +850,8 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
         bool compact=winner%2;
         if(d.volume()<=base.volume()*120/100){
             size_t need=compact_required(m,n,p,d.x,d.y,d.z,1,limit,packed);
-            size_t extra=compact?0:FftLayout{input,d}.real_bytes();
-            if(need<=limit && extra<=limit-need){
-                need+=extra;
+            need=WorkOptions{need,d.bytes<float>()}.bytes(compact);
+            if(need!=SIZE_MAX && need<=limit){
                 if(timing) *timing=saved_ms;
                 (*cache)->entries[(*cache)->next++%128]={device,bq,input,base,d,need,saved_ms,mode,compact,packed};
                 use(d,"disk hit",need,compact);
@@ -867,9 +871,8 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
         for(int k=0;k<2;k++){
             bool compact=k!=0;
             if(!allowed(compact)) continue;
-            size_t extra=compact?0:FftLayout{input,d}.real_bytes();
-            size_t bytes=minimum>SIZE_MAX-extra?SIZE_MAX:minimum+extra;
-            if(bytes>limit){
+            size_t bytes=WorkOptions{minimum,d.bytes<float>()}.bytes(compact);
+            if(bytes==SIZE_MAX || bytes>limit){
                 if(bytes<next_limit) next_limit=bytes;
                 fprintf(log,"CUDA FFT rejected: %dx%dx%d (budget or plan) work=%s\n",
                         d.x,d.y,d.z,work_name(compact));

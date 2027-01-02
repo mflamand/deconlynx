@@ -62,4 +62,16 @@ static_assert(weights.reserve()==1147474952 && weights.minimum()==63748616);
 static_assert(weights.packed(220672200)==946437416);
 static_assert(boundary.compressed(3223229916ULL,weights.packed(220672200))==packed);
 static_assert(boundary.compressed(3223229916ULL,weights.dense())>22470973195ULL);
+constexpr bool workspace_cases() {
+    using P=GpuMemoryPlan;
+    constexpr P::Workspace options{100,40};
+    bool compact=false;
+    return options.select(P::AUTO_WORK,140,compact)==140 && !compact &&
+           options.select(P::AUTO_WORK,139,compact)==100 && compact &&
+           options.select(P::SEPARATE_WORK,139,compact)==SIZE_MAX &&
+           options.select(P::SHARED_WORK,140,compact)==100 && compact &&
+           options.select(P::AUTO_WORK,99,compact)==SIZE_MAX &&
+           P::Workspace{SIZE_MAX-5,6}.bytes(false)==SIZE_MAX;
+}
+static_assert(workspace_cases());
 int main() {}
