@@ -1,10 +1,31 @@
 #include "shb_host.h"
+#include "backend.h"
 #include "host_volume.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <utility>
 
 using deconlynx::VolumeShape;
+
+// Null probes represent a disabled or unbuilt backend. Probe lazily: a
+// working CUDA installation should not require loading an OpenCL driver.
+struct BackendSelector {
+    static DwBackend select(BackendCapabilities &caps,int requested,
+                            DwCudaProbe cuda,DwClProbe opencl) {
+        caps={0,-1,0,0};
+        if(requested<0 && cuda && (caps.cuda_ready=cuda())>0)
+            return DW_BACKEND_CUDA;
+        if(opencl && (caps.opencl_index=opencl(requested,1))>=0)
+            return DW_BACKEND_OPENCL;
+        return DW_BACKEND_CPU;
+    }
+};
+
+DwBackend dw_select_backend(BackendCapabilities *caps,int requested,
+                            DwCudaProbe cuda,DwClProbe opencl)
+{
+    return BackendSelector::select(*caps,requested,cuda,opencl);
+}
 struct dw_host_volume { deconlynx::HostVolume<float> image; };
 
 // The monitor owns only per-invocation progress and timing, never plans.

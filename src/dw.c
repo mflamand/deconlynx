@@ -76,6 +76,7 @@ float * psf_autocrop(float * psf, int64_t * pM, int64_t * pN, int64_t * pP,  // 
 #endif
 
 #include "method_identity.h"
+#include "backend.h"
 #include "method_rl.h"
 #include "method_shb.h"
 
@@ -985,24 +986,30 @@ int dw_opts_enable_gpu(dw_opts * s)
     s->auto_gpu=1;
     // Resolve the backend before allocating image or FFT buffers. Never
     // restart an in-progress reconstruction after a processing error.
+    DwCudaProbe cuda=NULL;
+    DwClProbe opencl=NULL;
+    BackendCapabilities caps;
 #ifdef DW_CUDA
-    if(!s->cl_device_set && !getenv("DW_DISABLE_CUDA") && gpu_probe()){
+    if(!getenv("DW_DISABLE_CUDA")) cuda=gpu_probe;
+#endif
+#ifdef OPENCL
+    if(!getenv("DW_DISABLE_OPENCL")) opencl=clu_probe;
+#endif
+    const DwBackend selected=dw_select_backend(&caps,
+        s->cl_device_set?s->cl_device:-1,cuda,opencl);
+    if(selected==DW_BACKEND_CUDA){
         s->method=DW_METHOD_SHBCUDA;
         s->fun=&deconvolve_shb;
         fprintf(stderr,"Auto backend: CUDA (shbcuda)\n");
         return EXIT_SUCCESS;
     }
-#endif
 #ifdef OPENCL
-    if(!getenv("DW_DISABLE_OPENCL")){
-        int dev=clu_probe(s->cl_device_set ? s->cl_device : -1,1);
-        if(dev>=0){
-            s->cl_device=dev;
-            s->method=DW_METHOD_SHBCL2;
-            s->fun=&deconvolve_shb_cl2;
-            fprintf(stderr,"Auto backend: OpenCL (shbcl2), device %d\n",dev);
-            return EXIT_SUCCESS;
-        }
+    if(selected==DW_BACKEND_OPENCL){
+        s->cl_device=caps.opencl_index;
+        s->method=DW_METHOD_SHBCL2;
+        s->fun=&deconvolve_shb_cl2;
+        fprintf(stderr,"Auto backend: OpenCL (shbcl2), device %d\n",s->cl_device);
+        return EXIT_SUCCESS;
     }
 #endif
     s->fun=&deconvolve_shb;
