@@ -82,12 +82,39 @@ static float iter_shb(dw_fft * ff,
 // Opaque to C++: FFTW complex types and OpenMP loops remain C-only.
 struct ShbCpuKernel {
     dw_fft *ff;
-    const float *im;
+    float *im;
     fftwf_complex *spectrum;
     float *weights;
     int64_t m,n,p,a,b,c;
     dw_opts *options;
+    ftif_t *ftif;
 };
+
+// Keep TIFF, benchmark and console I/O on the C side of the bridge.
+void dw_shb_dot(ShbCpuKernel *k) { putdot(k->options); }
+
+void dw_shb_benchmark(ShbCpuKernel *k,float *x,int index,float error)
+{
+    benchmark_write(k->options,index,error,x,k->m,k->n,k->p,k->a,k->b,k->c);
+}
+
+void dw_shb_dump(ShbCpuKernel *k,dw_shb_volumes *host,float *x,int index)
+{
+    dw_opts *s=k->options;
+    float *temp=dw_host_take(host->scratch,
+        fim_subregion(x,k->a,k->b,k->c,k->m,k->n,k->p),k->m,k->n,k->p);
+    if(s->offset>0) {
+        fim_add_scalar(temp,k->m*k->n*k->p,-s->offset);
+        fim_project_positive(k->im,k->m*k->n*k->p);
+    }
+    char *name=gen_iterdump_name(s,index);
+    if(s->outFormat==32)
+        fim_tiff_write_float(k->ftif,name,temp,NULL,k->m,k->n,k->p);
+    else
+        fim_tiff_write(k->ftif,name,temp,NULL,k->m,k->n,k->p);
+    free(name);
+    dw_host_reset(host->scratch);
+}
 
 float dw_shb_cpu_update(ShbCpuKernel *k,const ShbParameters *params,
                         const float *x,float *xp,double alpha,float **next)
@@ -160,7 +187,7 @@ float * dw_shb_run(float * restrict im,
     const ShbParameters params={s->bg,s->alphamax,s->positivity,s->metric,
         s->iter_type,s->iter_type==DW_ITER_FIXED?s->nIter:s->maxiter,
         s->err_abs,s->err_rel};
-    dw_shb_configure(host->state,&params);
+    dw_shb_configure(host->session,&params);
 
     if(fim_maxAtOrigo(psf, pM, pN, pP) == 0)
     {
@@ -200,17 +227,17 @@ float * dw_shb_run(float * restrict im,
 #ifdef DW_CUDA
     // Never change the period of a circular convolution. For weighted jobs
     // choose before allocating the PSF, initial guess or boundary mask.
-    dw_execution_plan execution={wM,wN,wP,0,0};
     if(s->method==DW_METHOD_SHBCUDA){
         size_t cap=s->cuda_layout_budget?s->cuda_layout_budget:SIZE_MAX;
         int tiles=s->cuda_tile_count?s->cuda_tile_count:1;
-        if(!gpu_plan_execution(&execution,&s->cuda_choices,&s->cuda_plans,M,N,P,
-                s->borderQuality,s->cuda_fft_auto,cap,tiles,tiles>1?s->tiling_padding:0,
-                s->cuda_assembly!=NULL,s->log)){
+        const ShbCudaConfig job={M,N,P,&s->cuda_choices,s->borderQuality,
+            s->cuda_fft_auto,tiles,tiles>1?s->tiling_padding:0,cap,&s->cuda_plans,
+            s->log,s->cuda_profile,s->cuda_latest,s->cuda_assembly!=NULL,
+            s->fulldump || getenv("DW_DISABLE_CUDA_CROP")};
+        if(!dw_shb_plan(host->session,&job,&wM,&wN,&wP)){
             fprintf(stderr,"CUDA: no safe work buffer for this grid; reduce tile size or free VRAM\n");
             exit(EXIT_FAILURE);
         }
-        wM=execution.a; wN=execution.b; wP=execution.c;
     }
 #endif
     /* Total number of pixels */
@@ -397,13 +424,9 @@ float * dw_shb_run(float * restrict im,
 
 
 #ifdef DW_CUDA
-    CudaShbEngine *gpu = NULL;
     if(s->method == DW_METHOD_SHBCUDA)
     {
-        const ShbCudaConfig job={M,N,P,execution,&s->cuda_plans,s->log,
-            s->cuda_profile,s->cuda_latest,s->cuda_assembly!=NULL,
-            s->fulldump || getenv("DW_DISABLE_CUDA_CROP")};
-        gpu=dw_shb_start(host->state,&job,im,x,flat_value,cK,key,hit);
+        dw_shb_start(host->session,im,x,flat_value,cK,key,hit);
         // Diagnostics read back the current estimate during iteration.
         // Normal CUDA output needs no padded host buffer.
         if(device_flat && (s->iterdump > 0 || s->tsv))
@@ -414,65 +437,9 @@ float * dw_shb_run(float * restrict im,
         cK = NULL;
     }
 #endif
-    ShbCpuKernel cpu={ff,im,cK,W,M,N,P,wM,wN,wP,s};
-    int index,dump;
-    while((index=dw_shb_next(host->state,s->iterdump,&dump)) >= 0)
-    {
-        // Dumps describe the pre-update estimate; TSV describes the result.
-        if(dump) {
-#ifdef DW_CUDA
-            if(gpu) dw_shb_snapshot(gpu,x);
-#endif
-            float * temp = dw_host_take(host->scratch,
-                fim_subregion(x,wM,wN,wP,M,N,P),M,N,P);
-            if(s->offset > 0)
-            {
-                fim_add_scalar(temp, M*N*P, -s->offset);
-                fim_project_positive(im, M*N*P);
-            }
-            char * outname = gen_iterdump_name(s, index);
-            //printf(" Writing current guess to %s\n", outname);
-            if(s->outFormat == 32)
-            {
-                fim_tiff_write_float(ftif, outname, temp, NULL, M, N, P);
-            } else {
-                fim_tiff_write(ftif, outname, temp, NULL, M, N, P);
-            }
-            free(outname);
-            dw_host_reset(host->scratch);
-        }
-
-        const double alpha=dw_shb_alpha(host->state);
-        float err;
-#ifdef DW_CUDA
-        if(gpu) err=(float)dw_shb_step(gpu,alpha);
-        else
-#endif
-        {
-            err=dw_shb_cpu_step(host,&cpu,wM,wN,wP,&x,&xp,alpha);
-            putdot(s);
-        }
-        dw_shb_report(host->state,s,err);
-        if(s->tsv) {
-#ifdef DW_CUDA
-            if(gpu) dw_shb_snapshot(gpu,x);
-#endif
-            benchmark_write(s,index,err,x,M,N,P,wM,wN,wP);
-        }
-
-    } /* End of main loop */
-    float *out = NULL;
-#ifdef DW_CUDA
-    if(gpu)
-    {
-        out=dw_shb_finish(gpu,host,&x);
-    }
-#endif
-    // Only the CPU path swaps host iterates. CUDA selected the result above.
-    if(s->method != DW_METHOD_SHBCUDA && (!s->auto_gpu || !s->cuda_latest))
-    {
-        dw_shb_previous(host,&x,&xp);
-    }
+    ShbCpuKernel cpu={ff,im,cK,W,M,N,P,wM,wN,wP,s,ftif};
+    float *out=dw_shb_execute(host->session,&cpu,s,wM,wN,wP,&x,&xp,
+                              s->iterdump,s->tsv!=NULL,s->auto_gpu && s->cuda_latest);
 
     /* Drop large unused images before allocating the final crop. */
     dw_host_reset(host->previous);

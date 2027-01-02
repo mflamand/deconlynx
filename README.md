@@ -270,6 +270,27 @@ FFT dimensions and storage flags before allocating its padded images.
   direct, resident and disk output. Packed weights describe the requested
   policy; the later `CUDA weights` line reports the actual storage.
 
+### SHB execution and estimate selection
+
+The C entry point creates one [DeconvolutionSession](src/shb_host.cpp)
+per image or tile. It owns the host image slots, iteration loop and selected
+CUDA plan description. The outer run retains the reusable GPU workspace,
+PSF cache and assembly so a resident result remains valid until consumed.
+
+- `ShbParameters` captures the resolved background, momentum limit, metric,
+  positivity and stopping criteria. `ShbState` tracks completed updates and
+  host estimate roles without copying voxels.
+- `CpuShbEngine` adopts each new FFT result after the [C kernels](src/method_shb.c)
+  finish reading the previous estimate. `CudaShbEngine` borrows the GPU
+  workspace and selects resident, cropped or full readback.
+- `IterationMonitor` uses the existing convergence rules and owns per-tile
+  profiling. Iteration dumps sample before the update; TSV samples after it.
+
+Legacy SHB returns the previous estimate. For a fixed count, compare
+`--cuda-latest --iter N` with explicit CPU SHB at N+1 iterations. Check
+both odd and even counts to catch swapped output buffers. OpenCL continues
+to use its separate C methods.
+
 Run the host policy tests without CUDA:
 
 ```bash

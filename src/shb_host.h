@@ -7,7 +7,9 @@
 typedef struct CudaShbEngine CudaShbEngine;
 typedef struct {
     int64_t m,n,p;
-    dw_execution_plan plan;
+    dw_fft_choices **choices;
+    int quality,automatic,tiles,padding;
+    size_t budget;
     dw_gpu_plans **plans;
     FILE *log;
     int profiling,latest,resident,full;
@@ -18,10 +20,10 @@ typedef struct {
  * borrows their data for the numerical loop, never the owners themselves. */
 struct _dw_opts;
 typedef struct dw_host_volume dw_host_volume;
-typedef struct ShbState ShbState;
+typedef struct DeconvolutionSession DeconvolutionSession;
 typedef struct {
     dw_host_volume *current,*previous,*weights,*scratch;
-    ShbState *state;
+    DeconvolutionSession *session;
 } dw_shb_volumes;
 
 #ifdef __cplusplus
@@ -35,23 +37,20 @@ float *dw_host_alloc(dw_host_volume *,int64_t,int64_t,int64_t);
 float *dw_host_take(dw_host_volume *,float *,int64_t,int64_t,int64_t);
 float *dw_host_release(dw_host_volume *);
 void dw_host_reset(dw_host_volume *);
-void dw_shb_configure(ShbState *,const ShbParameters *);
-int dw_shb_next(ShbState *,int dump_interval,int *dump);
-void dw_shb_report(ShbState *,struct _dw_opts *,float);
-double dw_shb_alpha(const ShbState *);
+void dw_shb_configure(DeconvolutionSession *,const ShbParameters *);
 typedef struct ShbCpuKernel ShbCpuKernel;
-float dw_shb_cpu_step(dw_shb_volumes *,ShbCpuKernel *,int64_t,int64_t,int64_t,
-                      float **,float **,double);
+void dw_shb_dump(ShbCpuKernel *,dw_shb_volumes *,float *,int);
+void dw_shb_benchmark(ShbCpuKernel *,float *,int,float);
+void dw_shb_dot(ShbCpuKernel *);
+float *dw_shb_execute(DeconvolutionSession *,ShbCpuKernel *,struct _dw_opts *,
+    int64_t,int64_t,int64_t,float **,float **,int,int,int);
 float dw_shb_cpu_update(ShbCpuKernel *,const ShbParameters *,const float *,
                         float *,double,float **);
 void dw_shb_project(float *,size_t,float);
-void dw_shb_previous(dw_shb_volumes *,float **,float **);
 #ifdef DW_CUDA
-CudaShbEngine *dw_shb_start(ShbState *,const ShbCudaConfig *,const float *,
-    const float *,float,const void *,dw_psf_key,int);
-double dw_shb_step(CudaShbEngine *,double);
-void dw_shb_snapshot(CudaShbEngine *,float *);
-float *dw_shb_finish(CudaShbEngine *,dw_shb_volumes *,float **);
+int dw_shb_plan(DeconvolutionSession *,const ShbCudaConfig *,int64_t *,int64_t *,int64_t *);
+void dw_shb_start(DeconvolutionSession *,const float *,const float *,float,
+                  const void *,dw_psf_key,int);
 #endif
 #ifdef __cplusplus
 }
