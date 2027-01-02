@@ -2217,7 +2217,7 @@ dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i64 pN,i6
 }
 #endif
 
-static int
+int
 deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
                  float * restrict psf, const int64_t pM, const int64_t pN, const int64_t pP,
                  dw_opts * s)
@@ -2615,7 +2615,7 @@ int flatfieldCorrection(dw_opts * s, float * im, int64_t M, int64_t N, int64_t P
 }
 
 
-static void prefilter(dw_opts * s,
+void prefilter(dw_opts * s,
                       float * im, int64_t M, int64_t N, int64_t P,
                       __attribute__((unused)) float * psf,
                       __attribute__((unused)) int64_t pM,
@@ -2691,7 +2691,7 @@ static i64 expanded_dim(i64 m,i64 k,int bq)
     return m+(bq==1 ? (k+1)/2 : k-1);
 }
 
-static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,float *psf,
+int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,float *psf,
                        i64 pM,i64 pN,i64 pP)
 {
     const size_t mib=1024*1024,available=gpu_free_bytes();
@@ -2802,16 +2802,13 @@ static int cuda_layout(dw_opts *s,i64 M,i64 N,i64 P,float *psf,
 }
 #endif
 
-int dw_run(dw_opts * s)
+// Keep C-only OpenMP, device and logging details out of the C++ interface.
+void dw_job_begin(dw_opts *s,struct timespec *start)
 {
-    struct timespec tstart, tend;
-    dw_gettime(&tstart);
-    // Resolve after backend selection so CPU/OpenCL keep their defaults.
-    int original_padding=s->tiling_padding;
+    dw_gettime(start);
     if(s->method==DW_METHOD_SHBCUDA && !s->tilepad_set && s->tiling_padding==20)
         s->tiling_padding=192;
     dcw_init_log(s);
-    struct timespec profile_stamp;
     if(s->cuda_profile && s->method!=DW_METHOD_SHBCUDA)
         fprintf(s->log,"CUDA profile skipped: non-CUDA backend\n");
 
@@ -2823,191 +2820,17 @@ int dw_run(dw_opts * s)
 
     s->verbosity > 1 ? dw_fprint_info(NULL, s) : 0;
     dw_set_omp_threads(s);
+}
 
-    ftif_t * ftif = fim_tiff_new(stdout, s->verbosity);
-
-    int64_t M = 0, N = 0, P = 0;
-    ImageSource *source=dw_source_open(s,&M,&N,&P);
-    if(!source) {
-        fprintf(stderr,"Invalid image source: %s\n",s->imFile?s->imFile:"buffer");
-        fim_tiff_destroy(ftif);
-        s->tiling_padding=original_padding;
-        dcw_close_log(s);
-        return -1;
-    }
-
-    if(s->verbosity > 1)
-    {
-        printf("Image dimensions: %" PRId64 " x %" PRId64 " x %" PRId64 "\n",
-               M, N, P);
-    }
-
-
-    i64 pM=0,pN=0,pP=0;
-    float *psf=NULL;
-    int tiling = 0;
-#ifdef DW_CUDA
-    // A negative limit means automatic; zero explicitly requests an untiled job.
-    // A zero-iteration copy needs no GPU and must work without a CUDA context.
-    const int automatic=s->method==DW_METHOD_SHBCUDA && s->tiling_maxSize<0 && s->nIter!=0;
-    int original_limit=s->tiling_maxSize;
-    // Record the source extent before automatic layout search or manual tiling.
-    if(s->method==DW_METHOD_SHBCUDA && s->cuda_fft_auto && s->borderQuality>0 && s->nIter!=0)
-        gpu_fft_image(&s->cuda_choices,M,N,P,s->tiling_padding);
-    if(automatic && s->zcrop<=0 && s->auto_zcrop<=0){
-        psf=prepare_psf(s,M,N,P,&pM,&pN,&pP);
-        profile_host(s,&profile_stamp,NULL);
-        s->tiling_maxSize=cuda_layout(s,M,N,P,psf,pM,pN,pP);
-        profile_host(s,&profile_stamp,"layout");
-    }
-#endif
-    if(s->tiling_maxSize > 0 && (M > s->tiling_maxSize || N > s->tiling_maxSize))
-    {
-        tiling = 1;
-    }
-
-    float * im = NULL;
-    if(tiling == 0)
-    {
-        im=dw_source_read(source,&P);
-        if(!im) {
-            fprintf(stderr,"Image read or Z crop failed\n");
-            exit(EXIT_FAILURE);
-        }
-
-
-        if(fim_min(im, M*N*P) < 0)
-        {
-            fprintf(stderr,
-                    "ERROR: The image contains negative values, can not continue!\n");
-            fprintf(s->log,
-                    "ERROR: The image contains negative values, can not continue!\n");
-            exit(EXIT_FAILURE);
-        }
-        float maxval = fim_max(im, M*N*P);
-        if(maxval < 1.0)
-        {
-            fprintf(stderr,
-                    "ERROR: The image has too low intensity, can not continue!\n");
-            fprintf(s->log,
-                    "ERROR: The image has too low intensity, can not continue!\n");
-            fprintf(s->log, "The largest value of the input image is %f\n",
-                    maxval);
-            exit(EXIT_FAILURE);
-        }
-
-        if(maxval < 100)
-        {
-            if(s->verbosity > 0)
-            {
-                printf("WARNING: The largest value of the input image is %f\n",
-                       maxval);
-            }
-            fprintf(s->log,
-                    "WARNING: The largest value of the input image is %f\n",
-                    maxval);
-        }
-
-
-        if(s->refFile != NULL)
-        {
-            int64_t rM = 0, rN = 0, rP = 0;
-            s->ref = fim_imread(s->refFile, NULL, &rM, &rN, &rP, s->verbosity);
-            if(s->ref == NULL)
-            {
-                fprintf(stderr, "Failed to open %s\n", s->imFile);
-                exit(1);
-            }
-            if( (rM != M) || (rN != N) || (rP != P) )
-            {
-                fprintf(stderr, "Image and reference image does not have matching size\n");
-                exit(1);
-            }
-        }
-
-    }
-
-    ttags *T=dw_source_tags(source,ftif);
-
-    if(!psf) psf=prepare_psf(s,M,N,P,&pM,&pN,&pP);
-#ifdef DW_CUDA
-    if(automatic && (s->zcrop>0 || s->auto_zcrop>0))
-    {
-        profile_host(s,&profile_stamp,NULL);
-        cuda_layout(s,M,N,P,psf,pM,pN,pP);
-        profile_host(s,&profile_stamp,"layout");
-    }
-#endif
-
-
-    if(s->verbosity > 0)
-    {
-        printf("Output: %s(.log.txt)\n", s->outFile);
-    }
-
-    float * out = NULL;
-
-    if(tiling)
-    {
-        if(s->flatfieldFile != NULL)
-        {
-            dw_print_warning(stdout);
-            printf("Flat-field correction can't be used in tiled mode\n");
-        }
-        if(s->method==DW_METHOD_SHBCUDA && s->nIter!=0){
-            // Match untiled normalization exactly, once after the global crop.
-            fim_normalize_sum1(psf,pM,pN,pP);
-            fprintf(s->log,"CUDA global PSF: %" PRId64 "x%" PRId64 "x%" PRId64 "\n",pM,pN,pP);
-        }
-        deconvolve_tiles(M, N, P,
-                         psf, pM, pN, pP, // psf and size
-                         s);// settings
-        fim_free(psf);
-    } else {
-#ifdef DW_CUDA
-        if(!automatic || !gpu_has_spectrum(s->cuda_plans))
-#endif
-            fim_normalize_sum1(psf, pM, pN, pP);
-        if(s->flatfieldFile != NULL)
-        {
-            flatfieldCorrection(s, im, M, N, P);
-        }
-
-        /* Pre filter by psigma */
-        prefilter(s, im, M, N, P, psf, pM, pN, pP);
-
-        if(s->offset > 0)
-        {
-            fim_add_scalar(im, M*N*P, s->offset);
-        }
-
-        /* Note: psf is freed bu the deconvolve_* functions*/
-        out = s->fun(im, M, N, P, // input image and size
-                     psf, pM, pN, pP, // psf and size
-                     s);// settings
-
-        if(s->offset > 0)
-        {
-            fim_add_scalar(im, M*N*P, -s->offset);
-            fim_project_positive(im, M*N*P);
-        }
-
-        psf = NULL;
-    }
-    int status=EXIT_SUCCESS;
-    if(!tiling) {
-        fim_free(im);
-        status=dw_write_volume(s,out,T,M,N,P);
-    }
-
-    dw_source_close(source);
-
-    s->tiling_padding=original_padding;
+void dw_job_end(dw_opts *s,struct timespec *start,int padding,int limit,int status)
+{
+    struct timespec tend;
+    s->tiling_padding=padding;
+    s->tiling_maxSize=limit;
 #ifdef OPENCL
     clu_clear(&s->cl_plan);
 #endif
 #ifdef DW_CUDA
-    s->tiling_maxSize=original_limit;
     s->cuda_layout_budget=0;
     gpu_release_plans(&s->cuda_plans);
 #endif
@@ -3016,22 +2839,70 @@ int dw_run(dw_opts * s)
         printf("Finalizing "); fflush(stdout);
     }
 
-    fim_free(out);
-
-
     dw_gettime(&tend);
-    fprintf(s->log, "Took: %f s\n", timespec_diff(&tend, &tstart));
+    fprintf(s->log, "Took: %f s\n", timespec_diff(&tend, start));
     dcw_close_log(s);
 
     if(s->verbosity > 1)
     { fprint_peak_memory(stdout); }
 
-    if(s->verbosity > 0)
+    if(!status && s->verbosity > 0)
     {
         printf("Done!\n");
     }
-    fim_tiff_destroy(ftif);
-    return status;
+}
+
+int dw_validate_pixels(dw_opts *s,float *im,int64_t M,int64_t N,int64_t P)
+{
+    if(fim_min(im, M*N*P) < 0)
+    {
+        fprintf(stderr,
+                "ERROR: The image contains negative values, can not continue!\n");
+        fprintf(s->log,
+                "ERROR: The image contains negative values, can not continue!\n");
+        return EXIT_FAILURE;
+    }
+    float maxval = fim_max(im, M*N*P);
+    if(maxval < 1.0)
+    {
+        fprintf(stderr,
+                "ERROR: The image has too low intensity, can not continue!\n");
+        fprintf(s->log,
+                "ERROR: The image has too low intensity, can not continue!\n");
+        fprintf(s->log, "The largest value of the input image is %f\n",
+                maxval);
+        return EXIT_FAILURE;
+    }
+
+    if(maxval < 100)
+    {
+        if(s->verbosity > 0)
+        {
+            printf("WARNING: The largest value of the input image is %f\n",
+                   maxval);
+        }
+        fprintf(s->log,
+                "WARNING: The largest value of the input image is %f\n",
+                maxval);
+    }
+
+
+    if(s->refFile != NULL)
+    {
+        int64_t rM = 0, rN = 0, rP = 0;
+        s->ref = fim_imread(s->refFile, NULL, &rM, &rN, &rP, s->verbosity);
+        if(s->ref == NULL)
+        {
+            fprintf(stderr, "Failed to open %s\n", s->refFile);
+            return EXIT_FAILURE;
+        }
+        if( (rM != M) || (rN != N) || (rP != P) )
+        {
+            fprintf(stderr, "Image and reference image does not have matching size\n");
+            return EXIT_FAILURE;
+        }
+    }
+    return EXIT_SUCCESS;
 }
 
 int dw_deconvolve_cli(int argc, char ** argv)

@@ -70,8 +70,11 @@ popd
 :link
 setlocal EnableDelayedExpansion
 set "OBJS="
-for /f %%i in ('dir /b obj\*.obj ^| findstr /v /b /c:"tr_" /c:"kd_"') do set "OBJS=!OBJS! obj\%%i"
-link /NOLOGO /OPT:REF /OUT:bin\deconlynx.exe !OBJS! obj\kd.lib obj\tr.lib /LIBPATH:"%DEP%\lib" /LIBPATH:"%CUDA_PATH%\lib\x64" /LIBPATH:"%LLVM%\lib" cudart_static.lib cufft.lib OpenCL.lib delayimp.lib /DELAYLOAD:%FFT_NAME% /DELAYLOAD:OpenCL.dll libomp.lib fftw3f.lib fftw3.lib gsl.lib gslcblas.lib getopt.lib tiff.lib libpng16.lib z.lib || exit /b 1
+for /f %%i in ('dir /b obj\*.obj ^| findstr /v /b /c:"deconwolf_cli.obj" /c:"tr_" /c:"kd_"') do set "OBJS=!OBJS! obj\%%i"
+rem Archive only engine objects, so another front end can supply main.
+lib /nologo /out:obj\dw_engine.lib !OBJS! || exit /b 1
+set "ENGINE_LIBS=obj\dw_engine.lib obj\kd.lib obj\tr.lib /LIBPATH:"%DEP%\lib" /LIBPATH:"%CUDA_PATH%\lib\x64" /LIBPATH:"%LLVM%\lib" cudart_static.lib cufft.lib OpenCL.lib delayimp.lib /DELAYLOAD:%FFT_NAME% /DELAYLOAD:OpenCL.dll libomp.lib fftw3f.lib fftw3.lib gsl.lib gslcblas.lib getopt.lib tiff.lib libpng16.lib z.lib"
+link /NOLOGO /OPT:REF /OUT:bin\deconlynx.exe obj\deconwolf_cli.obj !ENGINE_LIBS! || exit /b 1
 copy /y "%FFT_DLL%" bin\ >nul || exit /b 1
 copy /y "%DEP%\bin\*.dll" bin\ >nul
 copy /y "%LLVM%\bin\libomp.dll" bin\ >nul
@@ -79,3 +82,10 @@ rem Refresh the legacy name on every link, including link-only rebuilds.
 rem A copy works in ZIP distributions without symlink permissions.
 copy /b /y bin\deconlynx.exe bin\dw-cuda.exe >nul || exit /b 1
 bin\deconlynx.exe --version
+if errorlevel 1 exit /b 1
+if /i "%2"=="test" (
+  rem Keep the test main outside obj so it never enters the archive.
+  clang-cl /nologo /O2 /MD /std:c17 /I"%SRC%" /c "%SRC%\..\util\check_engine.c" /Focheck_engine.obj || exit /b 1
+  link /NOLOGO /OPT:REF /OUT:bin\dw_engine_test.exe check_engine.obj !ENGINE_LIBS! || exit /b 1
+  bin\dw_engine_test.exe || exit /b 1
+)

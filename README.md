@@ -53,6 +53,29 @@ The C command-line interface calls a small C++ module through
 that the mixed-language executable links and reports the existing upstream
 attribution. The numerical backends have not been ported to C++20.
 
+## Reconstruction engine
+
+The CLI links the static `dw_engine` library. Its C++20
+`ReconstructionPipeline` probes an `ImageSource`, prepares a `PsfModel`,
+and selects whole-volume processing or a `TileScheduler` with a
+`TileAssembler`. `OutputWriter` handles the result. Untiled kernels take
+ownership of the prepared PSF; tiled jobs retain it until assembly ends.
+The C17 kernels and CLI options are shared, not reimplemented by clients.
+
+For an in-process client, include [deconlynx.h](src/deconlynx.h) and link
+`dw_engine`. [check_engine.c](util/check_engine.c) is a standalone example.
+Pass packed, X-fastest float image and PSF buffers, fixed iteration count
+and CPU (0) or automatic GPU selection (1). Inputs are copied; release the
+returned image with `dl_free`. This first API is untiled, BQ2, with CLI
+defaults including the intensity offset (+5 on the zero-update path).
+Use the CLI for file I/O, manual tiling or explicit backend selection.
+
+Run one job at a time. Some legacy allocation, FFT and device failures
+still terminate the process. Use a worker process for crash isolation.
+Build with `cmake --build build --target dw_engine_test` and run
+`build/dw_engine_test`. On Windows, after a full build, run
+`windows\build.cmd c test` with the same build environment.
+
 ## CUDA resource ownership
 
 On `cpp-core`, the CUDA backend uses C++17 RAII (Resource Acquisition Is

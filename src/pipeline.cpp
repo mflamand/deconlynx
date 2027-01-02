@@ -1,10 +1,12 @@
 #include "host_volume.hpp"
+#include "deconlynx.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
+#include <tuple>
 
 // Keep C99 restrict and C linkage local to the legacy imaging headers.
 #define restrict __restrict
@@ -96,26 +98,7 @@ struct ImageSource {
     }
 };
 
-ImageSource *dw_source_open(dw_opts *s,int64_t *m,int64_t *n,int64_t *p)
-{
-    std::unique_ptr<ImageSource> source(new(std::nothrow) ImageSource(s));
-    if(!source || !source->probe()) return nullptr;
-    *m=source->m; *n=source->n; *p=source->p;
-    return source.release();
-}
-float *dw_source_read(ImageSource *source,int64_t *p)
-{
-    auto result=source->read();
-    *p=source->p;
-    return result;
-}
-ttags *dw_source_tags(ImageSource *source,ftif_t *ftif)
-{
-    char software[]="deconwolf " deconwolf_version;
-    ttags_set_software(ftif,source->tags,software);
-    return source->tags;
-}
-void dw_source_close(ImageSource *source) { delete source; }
+
 
 // Cropping may replace and free its input. Hand over the FIM allocation
 // exactly once, never the caller's buffer or the CUDA shared tile kernel.
@@ -418,10 +401,158 @@ struct OutputWriter {
     }
 };
 
-int dw_write_volume(dw_opts *s,float *out,ttags *tags,int64_t m,int64_t n,int64_t z)
+// One scope per job. All normal and recoverable error returns release
+// image storage before dropping backend plans and closing the job log.
+class ReconstructionPipeline final {
+    using Pixels=std::unique_ptr<float,decltype(&fim_free)>;
+    dw_opts *s;
+    int padding,limit;
+    struct timespec start{};
+    int status=EXIT_FAILURE;
+
+    int reconstruct() {
+        std::unique_ptr<ftif_t,decltype(&fim_tiff_destroy)> tif(
+            fim_tiff_new(stdout,s->verbosity),fim_tiff_destroy);
+        ImageSource source(s);
+        if(!tif || !source.probe()) {
+            fprintf(stderr,"Invalid image source: %s\n",s->imFile?s->imFile:"buffer");
+            return EXIT_FAILURE;
+        }
+        auto [M,N,P]=std::make_tuple(source.m,source.n,source.p);
+        if(s->verbosity>1)
+            printf("Image dimensions: %" PRId64 " x %" PRId64 " x %" PRId64 "\n",M,N,P);
+        Pixels psf(nullptr,fim_free),im(nullptr,fim_free);
+        int64_t x=0,y=0,z=0;
+        auto prepare=[&] { psf.reset(prepare_psf(s,M,N,P,&x,&y,&z)); };
+#ifdef DW_CUDA
+        // Cropping changes the grid. Defer layout until the new depth is known.
+        bool cuda=s->method==DW_METHOD_SHBCUDA && s->nIter!=0;
+        bool automatic=cuda && limit<0;
+        bool crop=s->zcrop>0 || s->auto_zcrop>0;
+        if(cuda && s->cuda_fft_auto && s->borderQuality>0)
+            gpu_fft_image(&s->cuda_choices,M,N,P,s->tiling_padding);
+        auto layout=[&] {
+            struct timespec stamp{};
+            profile_host(s,&stamp,nullptr);
+            int side=cuda_layout(s,M,N,P,psf.get(),x,y,z);
+            profile_host(s,&stamp,"layout");
+            return side;
+        };
+        if(automatic && !crop) {
+            prepare();
+            s->tiling_maxSize=layout();
+        }
+#endif
+        int side=s->tiling_maxSize;
+        bool tiled=side>0 && (M>side || N>side);
+        if(!tiled) {
+            im.reset(source.read());
+            P=source.p;
+            if(!im || dw_validate_pixels(s,im.get(),M,N,P)) return EXIT_FAILURE;
+        }
+        char software[]="deconwolf " deconwolf_version;
+        ttags_set_software(tif.get(),source.tags,software);
+        if(!psf) prepare();
+#ifdef DW_CUDA
+        if(automatic && crop) layout();
+#endif
+        if(s->verbosity>0 && s->outFile) printf("Output: %s(.log.txt)\n",s->outFile);
+        if(tiled) {
+            if(!s->imFile || !s->outFile || s->write_result_to_buffer) return EXIT_FAILURE;
+            if(s->flatfieldFile) {
+                dw_print_warning(stdout);
+                printf("Flat-field correction can't be used in tiled mode\n");
+            }
+            if(s->method==DW_METHOD_SHBCUDA && s->nIter!=0) {
+                fim_normalize_sum1(psf.get(),x,y,z);
+                fprintf(s->log,"CUDA global PSF: %" PRId64 "x%" PRId64 "x%" PRId64 "\n",x,y,z);
+            }
+            return deconvolve_tiles(M,N,P,psf.get(),x,y,z,s);
+        }
+
+        // A retained CUDA spectrum already represents normalized pixels.
+#ifdef DW_CUDA
+        if(!automatic || !gpu_has_spectrum(s->cuda_plans))
+#endif
+            fim_normalize_sum1(psf.get(),x,y,z);
+        if(s->flatfieldFile && flatfieldCorrection(s,im.get(),M,N,P)) return EXIT_FAILURE;
+        prefilter(s,im.get(),M,N,P,psf.get(),x,y,z);
+        if(s->offset>0) fim_add_scalar(im.get(),M*N*P,s->offset);
+        // Kernels consume the PSF but only borrow the private image copy.
+        Pixels out(s->fun(im.get(),M,N,P,psf.release(),x,y,z,s),fim_free);
+        im.reset();
+        return OutputWriter{s,M,N,P}.volume(out.get(),source.tags);
+    }
+public:
+    explicit ReconstructionPipeline(dw_opts *job)
+        :s(job),padding(job->tiling_padding),limit(job->tiling_maxSize) {
+        dw_job_begin(s,&start);
+    }
+    ReconstructionPipeline(const ReconstructionPipeline &)=delete;
+    ~ReconstructionPipeline() { dw_job_end(s,&start,padding,limit,status); }
+    int run() { return status=reconstruct(); }
+};
+
+int dw_run(dw_opts *s)
 {
-    return OutputWriter{s,m,n,z}.volume(out,tags);
+    if(!s || !s->fun || (!s->log && !s->logFile)) return EXIT_FAILURE;
+    return ReconstructionPipeline(s).run();
 }
+
+// This small facade keeps compiler-dependent dw_opts and allocator details
+// private. No fabricated argv, input files, or global getopt state.
+int dl_reconstruct(dl_volume image,dl_volume psf,int iterations,int gpu,float **output)
+{
+    if(!output) return EXIT_FAILURE;
+    *output=nullptr;
+    auto valid=[](dl_volume v) {
+        return v.data && VolumeShape::from(v.x,v.y,v.z).bytes<float>()!=0;
+    };
+    if(!valid(image) || !valid(psf) || iterations<0 || (gpu!=0 && gpu!=1))
+        return EXIT_FAILURE;
+    double sum=0;
+    for(size_t i=0;i<size_t(psf.x)*psf.y*psf.z;++i) {
+        if(!std::isfinite(psf.data[i]) || psf.data[i]<0) return EXIT_FAILURE;
+        sum+=psf.data[i];
+    }
+    if(sum<=0) return EXIT_FAILURE;
+    for(size_t i=0;i<size_t(image.x)*image.y*image.z;++i)
+        if(!std::isfinite(image.data[i]) || image.data[i]<0) return EXIT_FAILURE;
+    // Legacy routines require a FILE sink. Do not write a log or require
+    // permission to create a temporary file in the Windows drive root.
+    auto close_log=[](FILE *f){ fclose(f); };
+#ifdef _WIN32
+    FILE *sink=nullptr;
+    if(fopen_s(&sink,"NUL","w")) return EXIT_FAILURE;
+#else
+    FILE *sink=fopen("/dev/null","w");
+#endif
+    std::unique_ptr<FILE,decltype(close_log)> log(sink,close_log);
+    if(!log) return EXIT_FAILURE;
+    dw_opts *s=dw_opts_new();
+    s->verbosity=0;
+    s->log=log.get();
+    s->leave_log_open=1;
+    // Both stages copy borrowed inputs before any in-place operation.
+    s->input_image=const_cast<float *>(image.data);
+    s->input_psf=const_cast<float *>(psf.data);
+    s->input_image_size.M=image.x; s->input_image_size.N=image.y; s->input_image_size.P=image.z;
+    s->input_psf_size.M=psf.x; s->input_psf_size.N=psf.y; s->input_psf_size.P=psf.z;
+    s->write_result_to_buffer=1;
+    s->tiling_maxSize=0;
+    s->iter_type=DW_ITER_FIXED;
+    s->nIter=iterations;
+    s->nIter_auto=0;
+    s->fftw3_planning=FFTW_ESTIMATE;
+    if(gpu && iterations) dw_opts_enable_gpu(s);
+    int rc=dw_opts_validate_and_init(s)==dw_ok ? dw_run(s) : EXIT_FAILURE;
+    if(!rc && s->result) *output=s->result;
+    else { free(s->result); rc=EXIT_FAILURE; }
+    dw_opts_free(&s);
+    return rc;
+}
+
+void dl_free(float *pixels) { free(pixels); }
 
 void dw_write_raw(dw_opts *s,ftif_t *tif,const char *path,int64_t m,int64_t n,int64_t z)
 {

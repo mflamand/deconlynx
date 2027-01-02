@@ -82,7 +82,6 @@ if (NOT CMAKE_BUILD_TYPE MATCHES Debug)
 endif()
 
 set(dw_SOURCES
-  src/deconwolf_cli.c
   src/cli_identity.cpp
   src/shb_host.cpp
   src/pipeline.cpp
@@ -131,7 +130,13 @@ set(dw_bw_SOURCES
     set(dw_SOURCES ${dw_SOURCES} src/dw_nuclei.c)
   endif()
 
-  add_executable(dw ${dw_SOURCES})
+  # Both front ends link the same kernels; main belongs only to the CLI.
+  add_library(dw_engine STATIC ${dw_SOURCES})
+  target_include_directories(dw_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  add_executable(dw src/deconwolf_cli.c)
+  target_link_libraries(dw PRIVATE dw_engine)
+  add_executable(dw_engine_test EXCLUDE_FROM_ALL util/check_engine.c)
+  target_link_libraries(dw_engine_test PRIVATE dw_engine)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Keep --target dw for existing build scripts, but link one real binary.
     # A relative link remains valid when the bin directory is relocated.
@@ -147,9 +152,9 @@ set(dw_bw_SOURCES
   add_executable(dw_bw ${dw_bw_SOURCES})
   # C sources rely on GNU extensions. Do not pass C flags to C++ or nvcc,
   # or change the language defaults of the bundled C libraries.
-  set_target_properties(dw dw_bw PROPERTIES
+  set_target_properties(dw dw_engine dw_bw PROPERTIES
     C_STANDARD 17 C_STANDARD_REQUIRED YES C_EXTENSIONS YES)
-  set_target_properties(dw PROPERTIES
+  set_target_properties(dw_engine PROPERTIES
     CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
   set_target_properties(dw_bw PROPERTIES VERSION ${PROJECT_VERSION})
   target_compile_definitions(dw_bw PUBLIC STANDALONE) # set -DSTANDALONE
@@ -165,17 +170,17 @@ set(dw_bw_SOURCES
   # kdtree
   #
   add_subdirectory("src/kdtree/")
-  target_include_directories(dw PUBLIC "src/kdtree/include/")
-  target_link_directories(dw PUBLIC "src/kdtree/")
-  target_link_libraries(dw PRIVATE kdtree)
+  target_include_directories(dw_engine PUBLIC "src/kdtree/include/")
+  target_link_directories(dw_engine PUBLIC "src/kdtree/")
+  target_link_libraries(dw_engine PRIVATE kdtree)
 
   #
   # trafo
   #
   add_subdirectory("src/trafo")
-  target_include_directories(dw PUBLIC "src/trafo/src/")
-  target_link_directories(dw PUBLIC "src/trafo/")
-  target_link_libraries(dw PRIVATE trafo)
+  target_include_directories(dw_engine PUBLIC "src/trafo/src/")
+  target_link_directories(dw_engine PUBLIC "src/trafo/")
+  target_link_libraries(dw_engine PRIVATE trafo)
 
   #
   # Parse version number from src/dw_version.h
@@ -216,7 +221,7 @@ set(dw_bw_SOURCES
   check_ipo_supported(RESULT result OUTPUT output)
   if(result)
     message("Enabling IPO")
-    set_property(TARGET dw PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+    set_property(TARGET dw dw_engine PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
     set_property(TARGET dw_bw PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_JOBS 8)
   else()
@@ -257,15 +262,15 @@ set(dw_bw_SOURCES
   else()
     find_package(FFTW REQUIRED FLOAT_LIB)
   endif()
-  target_link_libraries(dw PRIVATE FFTW::Double)
-  target_link_libraries(dw PRIVATE FFTW::Float)
+  target_link_libraries(dw_engine PUBLIC FFTW::Double)
+  target_link_libraries(dw_engine PUBLIC FFTW::Float)
 
 
   target_link_libraries(dw_bw PRIVATE FFTW::Float)
 
   if(UNIX)
     target_link_libraries(dw_bw PRIVATE FFTW::FloatOpenMP)
-    target_link_libraries(dw PRIVATE FFTW::FloatOpenMP)
+    target_link_libraries(dw_engine PUBLIC FFTW::FloatOpenMP)
   endif()
 
 
@@ -273,7 +278,7 @@ set(dw_bw_SOURCES
   # on windows, multicore support should be baked
   # into the basic library.
   if(NOT WIN32)
-    target_link_libraries(dw PRIVATE FFTW::FloatOpenMP)
+    target_link_libraries(dw_engine PUBLIC FFTW::FloatOpenMP)
   endif()
 
   #
@@ -282,7 +287,7 @@ set(dw_bw_SOURCES
 
   find_library(MATH_LIBRARY m)
   if(MATH_LIBRARY)
-    target_link_libraries(dw PRIVATE ${MATH_LIBRARY})
+    target_link_libraries(dw_engine PRIVATE ${MATH_LIBRARY})
     target_link_libraries(dw_bw PRIVATE ${MATH_LIBRARY})
   endif()
 
@@ -290,14 +295,14 @@ set(dw_bw_SOURCES
   # TIFF
   #
   find_package(TIFF)
-  target_link_libraries(dw PRIVATE ${TIFF_LIBRARIES})
+  target_link_libraries(dw_engine PRIVATE ${TIFF_LIBRARIES})
   target_link_libraries(dw_bw PRIVATE ${TIFF_LIBRARIES})
 
   #
   # Gnu Scientific Library
   #
   find_package(GSL)
-  target_link_libraries(dw PRIVATE ${GSL_LIBRARIES})
+  target_link_libraries(dw_engine PRIVATE ${GSL_LIBRARIES})
   target_link_libraries(dw_bw PRIVATE ${GSL_LIBRARIES})
 
   #
@@ -309,13 +314,13 @@ set(dw_bw_SOURCES
     find_package(OpenCL)
     if(OpenCL_FOUND)
       message("Will use OpenCL")
-      target_link_libraries(dw PRIVATE OpenCL::OpenCL)
+      target_link_libraries(dw_engine PUBLIC OpenCL::OpenCL)
       add_definitions(-DOPENCL)
       add_definitions(-DVKFFT_BACKEND=3)
-      target_include_directories(dw PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/VkFFT/vkFFT/)
-      target_sources(dw PRIVATE src/cl_util.c src/opencl_host.cpp)
-      target_sources(dw PRIVATE src/method_shb_cl.c)
-      target_sources(dw PRIVATE src/method_shb_cl2.c)
+      target_include_directories(dw_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/VkFFT/vkFFT/)
+      target_sources(dw_engine PRIVATE src/cl_util.c src/opencl_host.cpp)
+      target_sources(dw_engine PRIVATE src/method_shb_cl.c)
+      target_sources(dw_engine PRIVATE src/method_shb_cl2.c)
     else()
       message("No OpenCL :(")
     endif()
@@ -329,7 +334,7 @@ set(dw_bw_SOURCES
   find_package(OpenMP)
   if(OpenMP_C_FOUND)
     message("Found OpenMP")
-    target_link_libraries(dw PRIVATE OpenMP::OpenMP_C)
+    target_link_libraries(dw_engine PUBLIC OpenMP::OpenMP_C)
     target_link_libraries(dw_bw PRIVATE OpenMP::OpenMP_C)
   endif()
 
@@ -337,7 +342,7 @@ set(dw_bw_SOURCES
   # LibPNG
   #
   find_package(PNG)
-  target_link_libraries(dw PRIVATE PNG::PNG)
+  target_link_libraries(dw_engine PRIVATE PNG::PNG)
 
 
   #include(FindPNG)
@@ -370,17 +375,17 @@ set(dw_bw_SOURCES
     # On Linux, prefer static CUDA libraries so CPU/OpenCL can start even
     # when the machine has no toolkit or driver. The driver is probed later.
     if(UNIX AND TARGET CUDA::cufft_static AND TARGET CUDA::cudart_static)
-      set_target_properties(dw dw_cuda PROPERTIES CUDA_RUNTIME_LIBRARY Static)
+      set_target_properties(dw dw_engine dw_engine_test dw_cuda PROPERTIES CUDA_RUNTIME_LIBRARY Static)
       # Static cuFFT includes relocatable callback code. Resolve its device
       # registration symbols before the host linker builds the C executable.
       set_target_properties(dw_cuda PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
-      set_target_properties(dw PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+      set_target_properties(dw dw_engine_test PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS ON)
       target_link_libraries(dw_cuda PRIVATE CUDA::cufft_static CUDA::cudart_static ${CMAKE_DL_LIBS})
     else()
       target_link_libraries(dw_cuda PRIVATE CUDA::cufft CUDA::cudart ${CMAKE_DL_LIBS})
     endif()
-    target_link_libraries(dw PRIVATE dw_cuda)
-    target_compile_definitions(dw PRIVATE DW_CUDA)
+    target_link_libraries(dw_engine PRIVATE dw_cuda)
+    target_compile_definitions(dw_engine PUBLIC DW_CUDA)
   endif()
   set(CMAKE_BUILD_WITH_INSTALL_RPATH 1)
 
