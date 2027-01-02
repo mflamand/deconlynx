@@ -4,6 +4,7 @@
 #include "gpu_volume.hpp"
 #include "fft_layout.hpp"
 #include "gpu_memory_plan.hpp"
+#include "execution_plan.hpp"
 #include "volume.hpp"
 #include "gpu_assembly.hpp"
 #include <cerrno>
@@ -71,6 +72,7 @@ using grid=VolumeShape; // The planner's grid is a logical real-space shape.
 
 using deconlynx::FftLayout;
 using deconlynx::GpuMemoryPlan;
+using deconlynx::FftCandidate;
 using WeightPlan=GpuMemoryPlan::Weights;
 using Budget=GpuMemoryPlan::Budget;
 static_assert(sizeof(unsigned)==WeightPlan::word && sizeof(float)==WeightPlan::word);
@@ -858,12 +860,8 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
     grid nearby=xy;
     if(bq==2) nearby.z=smooth_length(base.z,13,1);
     grid candidates[]={base,xy,nearby,smooth(11,4),smooth(7,1),smooth(7,4),smooth(5,4),smooth(3,4)};
-    grid pick=base;
-    size_t peak=0;
-    double best=0;
-    size_t original=SIZE_MAX;
+    FftCandidate best,original;
     fft_disk disk(**cache,device,bq,input,base,mode,packed);
-    bool original_shared=false;
     auto allowed=[&](bool compact){
         return WorkOptions::allowed(mode,compact);
     };
@@ -905,27 +903,25 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
                         d.x,d.y,d.z,work_name(compact));
                 continue;
             }
-            if(i==0 && original==SIZE_MAX){ original=bytes; original_shared=compact; }
-            double ms=pair_ms(d,compact);
+            FftCandidate trial{d,compact,bytes,0,i};
+            if(i==0 && !original.fits(limit)) original=trial;
+            trial.ms=pair_ms(d,compact);
             fprintf(log,"CUDA FFT trial: %dx%dx%d %.4f ms/pair work=%s\n",
-                    d.x,d.y,d.z,ms,work_name(compact));
-            if(ms>0 && (!best || ms<best)){
-                best=ms; pick=d; peak=bytes; winner=2*i+k;
-            }
+                    d.x,d.y,d.z,trial.ms,work_name(compact));
+            if(trial.faster_than(best)) best=trial;
         }
     }
-    if(!best){
+    if(!best.timed()){
         // Never use a failed timing or a stale disk record as a winner.
-        if(shared) *shared=int(original_shared) | (packed?packed_bit:0);
-        fprintf(log,"CUDA FFT: %s\n",original==SIZE_MAX?"no grid in budget":"retaining original grid");
-        return original;
+        if(shared) *shared=int(original.shared) | (packed?packed_bit:0);
+        fprintf(log,"CUDA FFT: %s\n",original.bytes==SIZE_MAX?"no grid in budget":"retaining original grid");
+        return original.bytes;
     }
-    disk.write(winner,best,next_limit,log);
-    if(timing) *timing=best;
-    bool compact=winner%2;
-    (*cache)->entries[(*cache)->next++%128]={device,bq,input,base,pick,peak,best,mode,compact,packed};
-    use(pick,"selected",peak,compact);
-    return peak;
+    disk.write(best.slot(),best.ms,next_limit,log);
+    if(timing) *timing=best.ms;
+    (*cache)->entries[(*cache)->next++%128]={device,bq,input,base,best.grid,best.bytes,best.ms,mode,best.shared,packed};
+    use(best.grid,"selected",best.bytes,best.shared);
+    return best.bytes;
 }
 
 size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
@@ -1475,21 +1471,20 @@ size_t gpu_try_spectrum(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
     grid best{};
     size_t smallest=SIZE_MAX;
     double fastest=0;
-    struct result {grid d;size_t bytes;double ms;};
-    std::vector<result> fits;
+    std::vector<FftCandidate> fits;
     for(grid d:candidates){
         size_t bytes=spectrum_trial(slot,input,d,key,cap,false,log);
         if(bytes==SIZE_MAX) continue;
         double ms=pair_ms(d,true);
         if(ms<=0) continue;
         if(!fastest || ms<fastest) fastest=ms;
-        fits.push_back({d,bytes,ms});
+        fits.push_back({d,true,bytes,ms});
         fprintf(log,"CUDA spectrum timing: %dx%dx%d %.4f ms/pair\n",d.x,d.y,d.z,ms);
     }
     // Within timing noise prefer more headroom. Do not retain the old
     // candidate while measuring the next: both cannot fit simultaneously.
     for(auto r:fits) if(r.ms<=fastest*1.02 && r.bytes<smallest){
-        smallest=r.bytes; best=r.d; *timing=r.ms;
+        smallest=r.bytes; best=r.grid; *timing=r.ms;
     }
     if(smallest==SIZE_MAX) return SIZE_MAX;
     return spectrum_trial(slot,input,best,key,cap,true,log);
