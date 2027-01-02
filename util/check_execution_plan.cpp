@@ -25,4 +25,22 @@ int main() {
                                           {{8,8,9},true,450,1.02},
                                           {{8,8,10},true,400,1.03}});
     assert(best.bytes==450);
+    FftPlanCache cache;
+    cache.image(2048,2048,39,192);
+    FftPlanCache::Key key{0,2,{8,8,7},{10,10,7},P::AUTO_WORK,false};
+    cache.store(key,candidate);
+    assert(cache.find(key) && cache.find(key)->slot()==5);
+    auto different=key;
+    different.device=1;
+    assert(!cache.find(different));
+    different=key; different.packed=true;
+    assert(!cache.find(different));
+    cache.image(2048,2048,39,192);
+    assert(cache.find(key));
+    cache.image(2048,2048,39,128);
+    assert(!cache.find(key));
+    cache.store(key,{});
+    assert(!cache.find(key));
+    for(int i=0;i<=128;i++){different=key; different.device=i; cache.store(different,candidate);}
+    assert(!cache.find(key) && cache.find(different));
 }

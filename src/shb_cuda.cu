@@ -74,6 +74,7 @@ using deconlynx::FftLayout;
 using deconlynx::GpuMemoryPlan;
 using deconlynx::FftCandidate;
 using deconlynx::FftPlanner;
+using deconlynx::FftPlanCache;
 using WeightPlan=GpuMemoryPlan::Weights;
 using Budget=GpuMemoryPlan::Budget;
 static_assert(sizeof(unsigned)==WeightPlan::word && sizeof(float)==WeightPlan::word);
@@ -630,32 +631,20 @@ size_t gpu_fixed_grid(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
 
 // Keep timing decisions across images in one invocation, but never hold a
 // second tile workspace. The input shape matters for the VRAM estimate.
-struct dw_fft_choices {
-    // Keep both competing layouts resident as metadata, never as GPU buffers.
-    struct entry { int device,bq; grid input,base,pick; size_t bytes; double ms;
-                   work_policy mode; bool shared,packed; };
-    entry entries[128];
-    unsigned next;
-    int64_t width,height,depth;
-    int pad;
-};
+struct dw_fft_choices { FftPlanCache plans; };
 void gpu_fft_image(dw_fft_choices **cache,int64_t m,int64_t n,int64_t p,int pad)
 {
     if(!*cache) *cache=new dw_fft_choices{};
-    auto &s=**cache;
-    if(s.width!=m || s.height!=n || s.depth!=p || s.pad!=pad){
-        // Do not let a previous image bypass the on-disk key via the RAM cache.
-        s=dw_fft_choices{};
-        s.width=m; s.height=n; s.depth=p; s.pad=pad;
-    }
+    (*cache)->plans.image(m,n,p,pad);
 }
 
 // One small record per shape. A changed candidate list or timing policy
 // must bump the schema version. No filenames, pixels or plan handles persist.
-struct fft_disk {
+struct deconlynx::FftPlanCache::Disk {
     std::string key,path;
-    fft_disk(const dw_fft_choices &s,int device,int bq,grid input,grid base,work_policy mode,bool packed)
+    Disk(const FftPlanCache &s,const Key &request)
     {
+        const auto &[device,bq,input,base,mode,packed]=request;
         namespace fs=std::filesystem;
         const char *override_dir=std::getenv("DW_CUDA_FFT_CACHE");
         if(override_dir && (!*override_dir || !std::strcmp(override_dir,"off"))) return;
@@ -817,28 +806,30 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
                 reason,base.x,base.y,base.z,d.x,d.y,d.z,(bytes+1048575)>>20,work_name(compact));
     };
     auto budget=[cap](){return Budget::from_free(gpu_free_bytes()).capped(cap);};
-    for(auto &e:(*cache)->entries){
-        if(e.packed!=packed || e.device!=device || e.bq!=bq || e.mode!=mode || !(e.input==input) || !(e.base==base)) continue;
+    auto &plans=(*cache)->plans;
+    const FftPlanCache::Key key{device,bq,input,base,mode,packed};
+    if(auto hit=plans.find(key)){
+        auto &e=*hit;
         if(timing && Budget{cap}.fits(e.bytes)){
             *timing=e.ms;
-            use(e.pick,"preflight hit",e.bytes,e.shared);
+            use(e.grid,"preflight hit",e.bytes,e.shared);
             return e.bytes;
         }
         auto old=*slot;
         if(!timing && old && Budget{cap}.fits(e.bytes) &&
-           old->workspace.matches(device,e.pick.x,e.pick.y,e.pick.z) &&
+           old->workspace.matches(device,e.grid.x,e.grid.y,e.grid.z) &&
            old->workspace.reusable(input,e.shared,packed,true)){
-            use(e.pick,"cache hit",e.bytes,e.shared);
+            use(e.grid,"cache hit",e.bytes,e.shared);
             return e.bytes;
         }
         gpu_release_plans(slot);
-        if(!timing && budget().fits(e.bytes)){ use(e.pick,"cache hit",e.bytes,e.shared); return e.bytes; }
+        if(!timing && budget().fits(e.bytes)){ use(e.grid,"cache hit",e.bytes,e.shared); return e.bytes; }
         e={}; // Re-tune when the cached choice no longer fits.
     }
     gpu_release_plans(slot);
     const size_t limit=budget().limit;
     const FftPlanner planner(base,bq,mode);
-    fft_disk disk(**cache,device,bq,input,base,mode,packed);
+    FftPlanCache::Disk disk(plans,key);
     size_t winner=0;
     double saved_ms=0;
     if(disk.read(winner,saved_ms,limit)){
@@ -851,7 +842,7 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
             need=WorkOptions{need,d.bytes<float>()}.bytes(compact);
             if(need!=SIZE_MAX && need<=limit){
                 if(timing) *timing=saved_ms;
-                (*cache)->entries[(*cache)->next++%128]={device,bq,input,base,d,need,saved_ms,mode,compact,packed};
+                plans.store(key,{d,compact,need,saved_ms,winner/2});
                 use(d,"disk hit",need,compact);
                 return need;
             }
@@ -877,7 +868,7 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
     }
     disk.write(best.slot(),best.ms,result.next_limit,log);
     if(timing) *timing=best.ms;
-    (*cache)->entries[(*cache)->next++%128]={device,bq,input,base,best.grid,best.bytes,best.ms,mode,best.shared,packed};
+    plans.store(key,best);
     use(best.grid,"selected",best.bytes,best.shared);
     return best.bytes;
 }
@@ -906,10 +897,11 @@ size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
     // release a resident packed tile to retry an already rejected dense grid.
     bool first=mode==PACKED_WEIGHTS;
     if(mode==AUTO_WEIGHTS && !timing && *cache){
-        for(auto &e:(*cache)->entries)
-            if(e.packed && e.bq==bq && e.bytes<=cap && e.mode==policy() &&
-               e.input==grid{int(m),int(n),int(p)} && e.base==grid{int(*a),int(*b),int(*c)})
-                first=true;
+        int device;
+        CUDA(cudaGetDevice(&device));
+        const auto hit=(*cache)->plans.find({device,bq,grid::from(m,n,p),
+                                             grid::from(*a,*b,*c),policy(),true});
+        first=hit && hit->fits(cap);
     }
     size_t bytes=choose_storage(cache,slot,m,n,p,a,b,c,bq,cap,timing,log,shared,first);
     if(bytes==SIZE_MAX && mode==AUTO_WEIGHTS){

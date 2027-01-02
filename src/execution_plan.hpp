@@ -133,4 +133,42 @@ public:
         return best;
     }
 };
+// The process cache owns metadata only. Its nested disk adapter is defined
+// in the CUDA translation unit, where driver/device identifiers are known.
+class FftPlanCache {
+public:
+    struct Disk;
+    struct Key {
+        int device,bq;
+        VolumeShape input,base;
+        GpuMemoryPlan::Work mode;
+        bool packed;
+        constexpr bool operator==(const Key &k) const noexcept {
+            return device==k.device && bq==k.bq && input==k.input && base==k.base &&
+                   mode==k.mode && packed==k.packed;
+        }
+    };
+private:
+    struct Entry { Key key{}; FftCandidate value{}; };
+    Entry entries[128]{};
+    unsigned next=0;
+    std::int64_t width=0,height=0,depth=0;
+    int pad=0;
+public:
+    void image(std::int64_t m,std::int64_t n,std::int64_t p,int padding) {
+        if(width==m && height==n && depth==p && pad==padding) return;
+        for(auto &e:entries) e={};
+        next=0;
+        width=m; height=n; depth=p; pad=padding;
+    }
+    FftCandidate *find(const Key &k) {
+        for(auto &e:entries) if(e.key==k && e.value.timed()) return &e.value;
+        return nullptr;
+    }
+    void store(const Key &k,FftCandidate value) {
+        if(!value.timed()) return;
+        if(auto old=find(k)) *old=value;
+        else entries[next++%128]={k,value};
+    }
+};
 } // namespace deconlynx
