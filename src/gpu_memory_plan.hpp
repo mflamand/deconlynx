@@ -21,6 +21,25 @@ struct GpuMemoryPlan {
         }
     };
 
+    // All tiles span Z. The output and one XY normalization plane live
+    // together across tiles. Only XY indexing is restricted to signed int;
+    // the assembled stack can be larger than any one transform.
+    struct Assembly {
+        std::int64_t x,y,z;
+        constexpr std::size_t plane() const noexcept {
+            return x>0 && y>0 && x<=INT_MAX/y?std::size_t(x*y):0;
+        }
+        constexpr std::size_t bytes() const noexcept {
+            const auto xy=plane();
+            if(!xy || z<=0 || std::uint64_t(z)>=SIZE_MAX/sizeof(float)/xy)
+                return SIZE_MAX;
+            return xy*(std::size_t(z)+1)*sizeof(float);
+        }
+        constexpr bool fits(std::size_t room) const noexcept {
+            return bytes()!=SIZE_MAX && bytes()<=room;
+        }
+    };
+
     static constexpr std::size_t add(std::size_t a,std::size_t b) noexcept {
         return b>SIZE_MAX-a?SIZE_MAX:a+b;
     }

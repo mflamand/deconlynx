@@ -80,4 +80,13 @@ static_assert(Scratch{42,17}.peak()==42 && Scratch{17,42}.peak()==42);
 static_assert(Scratch{0,SIZE_MAX}.peak()==SIZE_MAX);
 static_assert(Scratch{SIZE_MAX,0}.peak()==SIZE_MAX);
 static_assert(Scratch{4079910912ULL,4079910912ULL}.peak()==boundary.scratch);
+using Assembly=GpuMemoryPlan::Assembly;
+constexpr Assembly stack{2304,2304,93};
+static_assert(stack.plane()==5308416 && stack.bytes()==1995964416);
+static_assert(stack.fits(stack.bytes()) && !stack.fits(stack.bytes()-1));
+static_assert(!Assembly{0,1,1}.fits(SIZE_MAX));
+static_assert(!Assembly{1,-1,1}.fits(SIZE_MAX));
+static_assert(!Assembly{INT_MAX,2,1}.fits(SIZE_MAX));
+static_assert(!Assembly{1,1,INT64_MAX}.fits(SIZE_MAX));
+static_assert(Assembly{65536,1024,64}.bytes()==17448304640ULL);
 int main() {}

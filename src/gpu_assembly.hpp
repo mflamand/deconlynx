@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu_buffer.hpp"
+#include "gpu_memory_plan.hpp"
 #include <climits>
 #include <cstdint>
 
@@ -24,27 +25,25 @@ public:
     GpuAssembly(const GpuAssembly &)=delete;
     GpuAssembly &operator=(const GpuAssembly &)=delete;
 
-    // Reject before multiplying by depth: the available byte budget bounds
-    // both element-count arithmetic and the extra normalization plane.
+    // Use the same checked shape for preflight and the actual allocation.
     static bool fits(std::int64_t m,std::int64_t n,std::int64_t p,std::size_t budget)
     {
-        return m>0 && n>0 && p>0 && m<=INT_MAX/n &&
-               std::uint64_t(p)<budget/sizeof(float)/std::size_t(m*n);
+        return GpuMemoryPlan::Assembly{m,n,p}.fits(budget);
     }
     [[nodiscard]] cudaError_t allocate(std::int64_t m,std::int64_t n,
                                        std::int64_t p,std::size_t budget)
     {
-        if(storage_ || !fits(m,n,p,budget)) return cudaErrorInvalidValue;
-        const auto plane=std::size_t(m*n);
+        const GpuMemoryPlan::Assembly layout{m,n,p};
+        if(storage_ || !layout.fits(budget)) return cudaErrorInvalidValue;
         GpuBuffer<float> pending;
-        auto status=pending.allocate(plane*(std::size_t(p)+1));
+        auto status=pending.allocate(layout.bytes()/sizeof(float));
         if(status!=cudaSuccess) return status;
         status=cudaMemset(pending.data(),0,pending.bytes());
         if(status!=cudaSuccess) return status;
         // Publish only fully initialized storage; failed setup unwinds locally.
         storage_=std::move(pending);
         width_=std::size_t(m);
-        plane_=plane;
+        plane_=layout.plane();
         return cudaSuccess;
     }
     std::size_t bytes() const { return storage_.bytes(); }
