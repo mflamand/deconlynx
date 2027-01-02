@@ -2400,10 +2400,7 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
         } else
 #endif
         {
-            tpsf=fim_copy(psf,pM*pN*pP);
-            fim_normalize_sum1(tpsf,tpM,tpN,tpP);
-            tpsf=psf_autocrop(tpsf,&tpM,&tpN,&tpP,tileM,tileN,tileP,s);
-            fim_normalize_sum1(tpsf,tpM,tpN,tpP);
+            tpsf=dw_tile_psf(s,psf,tileM,tileN,tileP,&tpM,&tpN,&tpP);
         }
 
         if(s->offset > 0)
@@ -2845,76 +2842,6 @@ static void dw_set_omp_threads(const dw_opts *s)
     return;
 }
 
-static float * acquire_psf(dw_opts *s, i64 * pM, i64 * pN, i64 *pP)
-{
-    if(s->input_psf != NULL)
-    {
-        *pM = s->input_psf_size.M;
-        *pN = s->input_psf_size.N;
-        *pP = s->input_psf_size.P;
-        i64 sz = *pM * *pN * *pP * sizeof(f32);
-        f32 * psf = fim_malloc(sz);
-        memcpy(psf, s->input_psf, sz);
-        return psf;
-    }
-
-    f32 * psf = fim_imread(s->psfFile, NULL, pM, pN, pP, s->verbosity);
-    if(psf == NULL)
-    {
-        fprintf(stderr, "Failed to open %s\n", s->psfFile);
-        return NULL;
-    }
-    return psf;
-}
-
-static float *prepare_psf(dw_opts *s,i64 M,i64 N,i64 P,i64 *pm,i64 *pn,i64 *pp)
-{
-    int64_t pM = 0, pN = 0, pP = 0;
-    float * psf = NULL;
-
-    if(s->verbosity > 0)
-    {
-        printf("Reading %s\n", s->psfFile);
-    }
-
-    psf = acquire_psf(s, &pM, &pN, &pP);
-    if(!psf) exit(EXIT_FAILURE);
-
-    if(s->verbosity > 4)
-    {
-        if(pM > 9)
-        {
-            printf("image data: ");
-            for(size_t kk = 0; kk<10; kk++)
-            {
-                printf("%f ", psf[kk]);
-            }
-            printf("\n");
-        }
-    }
-
-    if(fim_maxAtOrigo(psf, pM, pN, pP) == 0)
-    {
-        /* It might still be centered between pixels */
-        if(s->verbosity > 0)
-        {
-            dw_print_warning(stdout);
-            printf("The PSF is not centered!\n");
-        }
-        fprintf(s->log, " ! The PSF is not centered\n");
-    }
-
-    // Possibly the PSF will be cropped even more per tile later on
-
-    fim_normalize_sum1(psf, pM, pN, pP);
-    if(1)
-    {
-        psf = psf_autocrop(psf, &pM, &pN, &pP,
-                           M, N, P, s);
-    }
-    *pm=pM; *pn=pN; *pp=pP;
-    return psf;
-}
 
 #ifdef DW_CUDA
 static i64 expanded_dim(i64 m,i64 k,int bq)

@@ -110,3 +110,70 @@ ttags *dw_source_tags(ImageSource *source,ftif_t *ftif)
     return source->tags;
 }
 void dw_source_close(ImageSource *source) { delete source; }
+
+// Cropping may replace and free its input. Hand over the FIM allocation
+// exactly once, never the caller's buffer or the CUDA shared tile kernel.
+class PsfModel {
+    HostVolume<float> pixels;
+    dw_opts *s;
+public:
+    explicit PsfModel(dw_opts *opts):s(opts) {}
+    void copy(const float *data,int64_t x,int64_t y,int64_t z) {
+        if(!data || !pixels.allocate(VolumeShape::from(x,y,z))) {
+            fprintf(stderr,"Invalid PSF dimensions or buffer\n");
+            std::exit(EXIT_FAILURE);
+        }
+        std::memcpy(pixels.data(),data,pixels.bytes());
+    }
+    void load() {
+        const auto name=s->input_psf?"PSF buffer":s->psfFile;
+        if(s->verbosity>0) printf("Reading %s\n",name);
+        if(s->input_psf) {
+            const auto &d=s->input_psf_size;
+            copy(s->input_psf,d.M,d.N,d.P);
+        } else {
+            int64_t x=0,y=0,z=0;
+            float *data=fim_imread(name,nullptr,&x,&y,&z,s->verbosity);
+            if(!pixels.take_fim(data,VolumeShape::from(x,y,z))) {
+                fim_free(data);
+                fprintf(stderr,"Failed to open %s\n",name);
+                std::exit(EXIT_FAILURE);
+            }
+        }
+        auto d=pixels.shape();
+        if(s->verbosity>4 && d.x>9) {
+            printf("image data: ");
+            for(int i=0;i<10;i++) printf("%f ",pixels.data()[i]);
+            printf("\n");
+        }
+        if(!fim_maxAtOrigo(pixels.data(),d.x,d.y,d.z)) {
+            if(s->verbosity>0) printf("Warning: The PSF is not centered!\n");
+            fprintf(s->log," ! The PSF is not centered\n");
+        }
+    }
+    float *prepare(int64_t m,int64_t n,int64_t p,int64_t *x,int64_t *y,int64_t *z,bool tile) {
+        auto d=pixels.shape();
+        *x=d.x; *y=d.y; *z=d.z;
+        fim_normalize_sum1(pixels.data(),*x,*y,*z);
+        auto cropped=psf_autocrop(pixels.release(),x,y,z,m,n,p,s);
+        // A global crop must stay unmodified until the planner has selected
+        // its spectrum. A private tile copy goes directly to the backend.
+        if(tile) fim_normalize_sum1(cropped,*x,*y,*z);
+        return cropped;
+    }
+};
+
+float *prepare_psf(dw_opts *s,int64_t m,int64_t n,int64_t p,int64_t *x,int64_t *y,int64_t *z)
+{
+    PsfModel model(s);
+    model.load();
+    return model.prepare(m,n,p,x,y,z,false);
+}
+
+float *dw_tile_psf(dw_opts *s,const float *data,int64_t m,int64_t n,int64_t p,
+                   int64_t *x,int64_t *y,int64_t *z)
+{
+    PsfModel model(s);
+    model.copy(data,*x,*y,*z);
+    return model.prepare(m,n,p,x,y,z,true);
+}
