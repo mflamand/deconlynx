@@ -8,7 +8,10 @@ struct dw_host_volume { deconlynx::HostVolume<float> image; };
 
 struct ShbState {
     int completed=0;
-    double momentum(float limit) const {
+    dw_iterator_t iterator{};
+    ShbParameters parameters{};
+    double momentum() const {
+        const float limit=parameters.alpha_max;
         // Eq. 10 uses the zero-based update index and double arithmetic.
         double a=(float(completed)-1.0)/(float(completed)+2.0);
         if(a<0) a=0;
@@ -71,9 +74,17 @@ float *dw_host_take(dw_host_volume *slot,float *owned,int64_t m,int64_t n,int64_
 float *dw_host_release(dw_host_volume *slot) { return slot->image.release(); }
 void dw_host_reset(dw_host_volume *slot) { slot->image.reset(); }
 
-double dw_shb_alpha(const ShbState *state,float limit)
+dw_iterator_t *dw_shb_configure(ShbState *state,const ShbParameters *p)
 {
-    return state->momentum(limit);
+    // Same initial history as dw_iterator_new, without a heap allocation.
+    state->parameters=*p;
+    state->iterator={1,1,-1,p->limit,p->relative,p->absolute,p->stop};
+    return &state->iterator;
+}
+
+double dw_shb_alpha(const ShbState *state)
+{
+    return state->momentum();
 }
 
 void dw_shb_advance(dw_shb_volumes *v,float **x,float **xp)

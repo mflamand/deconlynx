@@ -20,7 +20,7 @@ static float iter_shb(dw_fft * ff,
     float * restrict W, // Bertero Weights
     const int64_t wM, const int64_t wN, const int64_t wP, // expanded size
     const int64_t M, const int64_t N, const int64_t P, // input image size
-    __attribute__((unused)) const dw_opts * s)
+    const dw_opts * s, dw_metric metric)
 {
     const size_t wMNP = wM*wN*wP;
 
@@ -29,7 +29,7 @@ static float iter_shb(dw_fft * ff,
     putdot(s);
     float * y = fft_convolve_cc_f2(ff, cK, Pk, wM, wN, wP); // Pk is freed
 
-    float error = getError(y, im, M, N, P, wM, wN, wP, s->metric);
+    float error = getError(y, im, M, N, P, wM, wN, wP, metric);
     putdot(s);
 
 
@@ -123,6 +123,12 @@ float * dw_shb_run(float * restrict im,
         fprintf(s->log, "Setting the background level to %f\n", s->bg);
     }
 
+
+    // Freeze the resolved background, not the pre-auto CLI default.
+    const ShbParameters params={s->bg,s->alphamax,s->positivity,s->metric,
+        s->iter_type,s->iter_type==DW_ITER_FIXED?s->nIter:s->maxiter,
+        s->err_abs,s->err_rel};
+    dw_iterator_t *it=dw_shb_configure(host->state,&params);
 
     if(fim_maxAtOrigo(psf, pM, pN, pP) == 0)
     {
@@ -321,7 +327,7 @@ float * dw_shb_run(float * restrict im,
         // a missed global-start override without changing the iterates.
         if(s->method==DW_METHOD_SHBCUDA && s->cuda_profile)
             fprintf(s->log,"PROFILE flat seed %.9g first_input %.9g\n",
-                    flat_value,fmaxf(flat_value,s->bg));
+                    flat_value,fmaxf(flat_value,params.background));
         device_flat = s->method == DW_METHOD_SHBCUDA &&
                       !getenv("DW_DISABLE_CUDA_INIT");
 #endif
@@ -358,7 +364,6 @@ float * dw_shb_run(float * restrict im,
 
 
 
-    dw_iterator_t * it = dw_iterator_new(s);
 #ifdef DW_CUDA
     dw_gpu *gpu = NULL;
     dw_profile *profile = NULL;
@@ -409,11 +414,12 @@ float * dw_shb_run(float * restrict im,
         float * p = xp; /* Borrow the previous image for extrapolation. */
 
         /* Eq. 10 in SHB paper */
-        double alpha = dw_shb_alpha(host->state,s->alphamax);
+        double alpha = dw_shb_alpha(host->state);
 #ifdef DW_CUDA
         if(gpu)
         {
-            double err = gpu_step(gpu,alpha,s->bg,s->positivity,s->metric == DW_METRIC_IDIV,profile);
+            double err = gpu_step(gpu,alpha,params.background,params.positive,
+                                  params.metric == DW_METRIC_IDIV,profile);
             dw_shb_advance(host,NULL,NULL);
             dw_iterator_set_error(it,err);
             dw_iterator_show(it,s);
@@ -432,7 +438,7 @@ float * dw_shb_run(float * restrict im,
             for(size_t kk = 0; kk<wMNP; kk++)
             {
                 p[kk] = x[kk] + alpha*(x[kk]-xp[kk]);
-                p[kk] < s->bg ? p[kk] = s->bg : 0; // TODO
+                if(p[kk]<params.background) p[kk]=params.background;
             }
 
 
@@ -448,20 +454,20 @@ float * dw_shb_run(float * restrict im,
             W, // Weights (to handle boundaries)
             wM, wN, wP, // Expanded size
             M, N, P, // Original size
-            s);
+            s,params.metric);
         /* Take the FFT result only after iter_shb has finished reading p. */
         dw_host_take(host->previous,next,wM,wN,wP);
         dw_shb_advance(host,&x,&xp);
         dw_iterator_set_error(it, err);
         /* Enforce a priori information about the lowest possible value */
-        if(s->positivity)
+        if(params.positive)
         {
 #pragma omp parallel for shared(x)
             for(size_t kk = 0; kk<wMNP; kk++)
             {
-                if(x[kk] < s->bg)
+                if(x[kk] < params.background)
                 {
-                    x[kk] = s->bg;
+                    x[kk] = params.background;
                 }
             }
         }
@@ -471,7 +477,6 @@ float * dw_shb_run(float * restrict im,
         benchmark_write(s, it->iter, it->error, x, M, N, P, wM, wN, wP);
 
     } /* End of main loop */
-    dw_iterator_free(it);
     float *out = NULL;
 #ifdef DW_CUDA
     if(gpu)

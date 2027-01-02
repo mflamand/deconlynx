@@ -72,16 +72,7 @@ typedef enum {
     DW_START_IDENTITY,
 } dw_start_condition;
 
-typedef enum {
-    DW_METRIC_MSE, /* Mean Square Error */
-    DW_METRIC_IDIV /* I-Divergence */
-} dw_metric;
-
-typedef enum {
-    DW_ITER_ABS,
-    DW_ITER_REL,
-    DW_ITER_FIXED
-} dw_iter_type;
+#include "shb_iteration.h"
 
 
 struct _dw_opts; /* Forward declaration */
@@ -310,15 +301,6 @@ void benchmark_write(dw_opts * s, int iter, double fMSE, const float * x,
 
 
 
-typedef struct{
-    float error; /* Current error */
-    float lasterror; /* Last error */
-    int iter; /* Current iteration */
-    int niter; /* Max number of iterations */
-    float relerror; /* Relative error to stop at */
-    float abserror; /* Absolute error to stop at */
-    dw_iter_type itertype; /* Stop condition class */
-} dw_iterator_t;
 
 dw_iterator_t * dw_iterator_new(const dw_opts *);
 int dw_iterator_next(dw_iterator_t * );

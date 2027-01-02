@@ -23,6 +23,10 @@ for q in 0 1 2; do
         compare --bq "$q" --iter "$n" --start_lp
     done
 done
+# Compare early exits as well as a convergence run hitting its hard cap.
+compare --abserror 1e20 --maxiter 5
+compare --relerror 0.02 --maxiter 5
+compare --abserror 0 --maxiter 4 --mse
 compare --iter 3 --bq 2 --no-inplace
 compare --iter 3 --bq 1 --tilesize 40 --tilepad 5
 compare --iter 4 --bq 2 --tilesize 40 --tilepad 5 --start_id

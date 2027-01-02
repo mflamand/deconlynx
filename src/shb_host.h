@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "shb_iteration.h"
 
 /* Private bridge: the C++ entry point owns these slots on its stack. C
  * borrows their data for the numerical loop, never the owners themselves. */
@@ -23,7 +24,8 @@ float *dw_host_alloc(dw_host_volume *,int64_t,int64_t,int64_t);
 float *dw_host_take(dw_host_volume *,float *,int64_t,int64_t,int64_t);
 float *dw_host_release(dw_host_volume *);
 void dw_host_reset(dw_host_volume *);
-double dw_shb_alpha(const ShbState *,float);
+dw_iterator_t *dw_shb_configure(ShbState *,const ShbParameters *);
+double dw_shb_alpha(const ShbState *);
 void dw_shb_advance(dw_shb_volumes *,float **,float **);
 void dw_shb_previous(dw_shb_volumes *,float **,float **);
 #ifdef __cplusplus
