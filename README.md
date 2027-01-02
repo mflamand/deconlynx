@@ -55,12 +55,37 @@ attribution. The numerical backends have not been ported to C++20.
 
 ## Reconstruction engine
 
-The CLI links the static `dw_engine` library. Its C++20
-`ReconstructionPipeline` probes an `ImageSource`, prepares a `PsfModel`,
-and selects whole-volume processing or a `TileScheduler` with a
-`TileAssembler`. `OutputWriter` handles the result. Untiled kernels take
-ownership of the prepared PSF; tiled jobs retain it until assembly ends.
-The C17 kernels and CLI options are shared, not reimplemented by clients.
+### Phase 6 architecture
+
+The CLI and in-memory clients link the same static `dw_engine` library.
+The C++20 [reconstruction pipeline](src/pipeline.cpp) runs the selected
+backend once for a whole volume or once per tile.
+
+```mermaid
+flowchart TD
+    CLI["DeconLynx CLI"] -->|Files| Pipeline
+    Client["In-memory client"] -->|dl_reconstruct| Pipeline
+    subgraph Engine["dw_engine"]
+        Pipeline["ReconstructionPipeline"] --> Source["ImageSource"]
+        Source --> PSF["PsfModel"]
+        PSF --> Layout{"Reconstruction layout"}
+        Layout -->|Whole volume| Backend
+        Layout -->|Tiled CLI job| Scheduler["TileScheduler"]
+        Scheduler -->|One tile at a time| Backend
+        Backend["SHB backend: CPU / FFTW, OpenCL / VkFFT, or CUDA / cuFFT"]
+        Backend -->|Whole result| Writer["OutputWriter"]
+        Backend -->|Tile results| Assembler["TileAssembler"]
+        Assembler -->|Assembled volume| Writer
+    end
+    Writer -->|CLI| File["TIFF or NPY"]
+    Writer -->|Untiled client| Buffer["Float buffer"]
+```
+
+Untiled kernels take ownership of the prepared PSF and send their result
+directly to `OutputWriter`. Tiled jobs retain the global PSF until
+`TileAssembler` finishes combining the tiles on the host or CUDA device.
+
+### In-memory API
 
 For an in-process client, include [deconlynx.h](src/deconlynx.h) and link
 `dw_engine`. [check_engine.c](util/check_engine.c) is a standalone example.
