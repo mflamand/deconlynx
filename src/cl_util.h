@@ -45,6 +45,7 @@
 
 #include "fim.h"
 #include "opencl_host.h"
+#include "backend.h"
 
 /* Pad first dimension */
 #define PAD_FIRST_DIM 1
@@ -56,6 +57,7 @@ const char* clGetErrorString(int errorCode);
 typedef struct clu_env {
     int verbose;
     int device_index;
+    BackendCapabilities caps;
     size_t grid[6];
     OpenClBuffers *buffers;
     OpenClContext *owner;

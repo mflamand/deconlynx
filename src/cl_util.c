@@ -1260,12 +1260,25 @@ void cl_crash_fun (
     return;
 }
 
+static int cl_limits(cl_device_id dev,BackendCapabilities *caps)
+{
+    cl_ulong total=0,limit=0;
+    if(clGetDeviceInfo(dev,CL_DEVICE_GLOBAL_MEM_SIZE,sizeof total,&total,NULL) ||
+       clGetDeviceInfo(dev,CL_DEVICE_MAX_MEM_ALLOC_SIZE,sizeof limit,&limit,NULL) ||
+       !total || !limit) return 0;
+    caps->global_bytes=total;
+    caps->max_object_bytes=limit;
+    return 1;
+}
+
 // Automatic selection must tolerate an empty ICD, CPU-only platforms and
 // devices whose drivers enumerate successfully but cannot create a queue.
 static int usable_device(cl_device_id dev, int gpu_only)
 {
     cl_device_type type=0;
     cl_bool available=0, compiler=0;
+    BackendCapabilities caps={0};
+    if(!cl_limits(dev,&caps)) return 0;
     if(clGetDeviceInfo(dev,CL_DEVICE_TYPE,sizeof(type),&type,NULL)!=CL_SUCCESS ||
        (gpu_only && !(type & CL_DEVICE_TYPE_GPU)) ||
        clGetDeviceInfo(dev,CL_DEVICE_AVAILABLE,sizeof(available),&available,NULL)!=CL_SUCCESS ||
@@ -1357,6 +1370,8 @@ clu_env_t * clu_new(int verbose, int cl_device)
         exit(EXIT_FAILURE);
     }
     if(env->verbose>1) clu_print_device_info(stdout,env->device_id);
+    env->caps.opencl_index=cl_device;
+    if(!cl_limits(env->device_id,&env->caps)) check_CL(CL_INVALID_DEVICE);
 
     cl_int ret = CL_SUCCESS;
     env->context = clCreateContext( NULL,
@@ -1414,6 +1429,17 @@ clu_env_t *clu_acquire(clu_env_t **slot,int verbose,int device,FILE *log,
     }
     clu_clear(slot);
     clu_env_t *env=clu_new(verbose,device);
+    fprintf(log,"OpenCL device %d: total %llu bytes, max object %llu bytes\n",
+            device,(unsigned long long)env->caps.global_bytes,
+            (unsigned long long)env->caps.max_object_bytes);
+    // An in-place real transform requires padded rows. Divide the limit
+    // down instead of multiplying untrusted dimensions into an overflow.
+    if(!a || !b || !c || a/2+1 > env->caps.max_object_bytes/sizeof(float)/2/b/c) {
+        fprintf(stderr,"OpenCL FFT buffer exceeds device limit; use smaller tiles.\n");
+        dw_cl_close(env->owner);
+        free(env);
+        return NULL;
+    }
     if(!clu_prepare_kernels(env,m,n,p,a,b,c)) {
         clu_destroy(env);
         return NULL;

@@ -442,13 +442,16 @@ float * deconvolve_shb_cl2(float * restrict im,
         fim_insert(im_full, wM, wN, wP,
                    im, M, N, P);
         fimcl_t * im_full_gpu = fimcl_new(clu, fimcl_real, im_full, wM, wN, wP);
+        fim_free(im_full);
         fimcl_t * fft_im_full_gpu = fimcl_fft(im_full_gpu);
-        im_full_gpu = NULL;
+        fimcl_free(im_full_gpu);
         // magic thresholding
 
         fimcl_preprocess(fft_im_full_gpu, fft_PSF_gpu, s->psf_pass);
         im_full_gpu = fimcl_ifft(fft_im_full_gpu);
+        fimcl_free(fft_im_full_gpu);
         float * im_filt = fimcl_download(im_full_gpu);
+        fimcl_free(im_full_gpu);
         float * im_filt_cropped = fim_subregion(im_filt, wM, wN, wP, M, N, P);
         fim_free(im_filt);
         im_gpu = fimcl_new(clu, fimcl_real, im_filt_cropped, M, N, P);
