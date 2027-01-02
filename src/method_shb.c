@@ -409,13 +409,12 @@ float * dw_shb_run(float * restrict im,
         float * p = xp; /* Borrow the previous image for extrapolation. */
 
         /* Eq. 10 in SHB paper */
-        double alpha = ((float) it->iter-1.0)/((float) it->iter+2.0);
-        alpha < 0 ? alpha = 0: 0;
-        alpha > s->alphamax ? alpha = s->alphamax : 0;
+        double alpha = dw_shb_alpha(host->state,s->alphamax);
 #ifdef DW_CUDA
         if(gpu)
         {
             double err = gpu_step(gpu,alpha,s->bg,s->positivity,s->metric == DW_METRIC_IDIV,profile);
+            dw_shb_advance(host,NULL,NULL);
             dw_iterator_set_error(it,err);
             dw_iterator_show(it,s);
             if(s->tsv)
@@ -452,7 +451,7 @@ float * dw_shb_run(float * restrict im,
             s);
         /* Take the FFT result only after iter_shb has finished reading p. */
         dw_host_take(host->previous,next,wM,wN,wP);
-        dw_shb_swap(host,&x,&xp);
+        dw_shb_advance(host,&x,&xp);
         dw_iterator_set_error(it, err);
         /* Enforce a priori information about the lowest possible value */
         if(s->positivity)
@@ -508,7 +507,7 @@ float * dw_shb_run(float * restrict im,
     // Only the CPU path swaps host iterates. CUDA selected the result above.
     if(s->method != DW_METHOD_SHBCUDA && (!s->auto_gpu || !s->cuda_latest))
     {
-        dw_shb_swap(host,&x,&xp);
+        dw_shb_previous(host,&x,&xp);
     }
 
     /* Drop large unused images before allocating the final crop. */

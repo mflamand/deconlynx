@@ -6,6 +6,21 @@
 using deconlynx::VolumeShape;
 struct dw_host_volume { deconlynx::HostVolume<float> image; };
 
+struct ShbState {
+    int completed=0;
+    double momentum(float limit) const {
+        // Eq. 10 uses the zero-based update index and double arithmetic.
+        double a=(float(completed)-1.0)/(float(completed)+2.0);
+        if(a<0) a=0;
+        return a>limit ? limit : a;
+    }
+    void rotate(dw_shb_volumes &v,float **x,float **xp) {
+        std::swap(v.current,v.previous);
+        *x=v.current->image.data();
+        *xp=v.previous->image.data();
+    }
+};
+
 // Keep the existing deconvolve_shb C ABI. Each invocation (including a
 // single tile) has a stack frame that releases its images on every return.
 extern "C" float *deconvolve_shb(float *im,int64_t m,int64_t n,int64_t p,
@@ -13,7 +28,8 @@ extern "C" float *deconvolve_shb(float *im,int64_t m,int64_t n,int64_t p,
                                  struct _dw_opts *options)
 {
     dw_host_volume current,previous,weights,scratch;
-    dw_shb_volumes volumes{&current,&previous,&weights,&scratch};
+    ShbState state;
+    dw_shb_volumes volumes{&current,&previous,&weights,&scratch,&state};
     return dw_shb_run(im,m,n,p,psf,a,b,c,options,&volumes);
 }
 
@@ -55,10 +71,20 @@ float *dw_host_take(dw_host_volume *slot,float *owned,int64_t m,int64_t n,int64_
 float *dw_host_release(dw_host_volume *slot) { return slot->image.release(); }
 void dw_host_reset(dw_host_volume *slot) { slot->image.reset(); }
 
-void dw_shb_swap(dw_shb_volumes *v,float **x,float **xp)
+double dw_shb_alpha(const ShbState *state,float limit)
 {
-    // Rotate roles, not voxel data. Always refresh both C borrows together.
-    std::swap(v->current,v->previous);
-    *x=v->current->image.data();
-    *xp=v->previous->image.data();
+    return state->momentum(limit);
+}
+
+void dw_shb_advance(dw_shb_volumes *v,float **x,float **xp)
+{
+    // CUDA already rotated device pointers; never swap its diagnostic buffer.
+    if(x) v->state->rotate(*v,x,xp);
+    ++v->state->completed;
+}
+
+void dw_shb_previous(dw_shb_volumes *v,float **x,float **xp)
+{
+    // Selecting legacy output is not another numerical update.
+    v->state->rotate(*v,x,xp);
 }
