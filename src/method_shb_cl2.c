@@ -256,9 +256,9 @@ float * deconvolve_shb_cl2(float * restrict im,
 
     // Large prime factors can require more VkFFT scratch than the device
     // allows. Change only a failed weighted plan, never the circular period.
-    clu_env_t *clu=clu_new(s->verbosity,s->cl_device);
-    if(!clu_prepare_kernels(clu,M,N,P,wM,wN,wP)) {
-        clu_destroy(clu);
+    clu_env_t *clu=clu_acquire(&s->cl_plan,s->verbosity,s->cl_device,s->log,
+                               M,N,P,wM,wN,wP);
+    if(!clu) {
         if(!s->borderQuality) {
             fprintf(stderr,"VkFFT allocation failed on circular grid; try tiling.\n");
             exit(EXIT_FAILURE);
@@ -267,9 +267,9 @@ float * deconvolve_shb_cl2(float * restrict im,
         wN=clu_next_fft_size(wN);
         wP=clu_next_fft_size(wP);
         fprintf(s->log,"VkFFT allocation failed; retrying smooth weighted grid\n");
-        clu=clu_new(s->verbosity,s->cl_device);
-        if(!clu_prepare_kernels(clu,M,N,P,wM,wN,wP)) {
-            clu_destroy(clu);
+        clu=clu_acquire(&s->cl_plan,s->verbosity,s->cl_device,s->log,
+                        M,N,P,wM,wN,wP);
+        if(!clu) {
             fprintf(stderr,"VkFFT allocation failed; try smaller tiles.\n");
             exit(EXIT_FAILURE);
         }
@@ -608,7 +608,7 @@ float * deconvolve_shb_cl2(float * restrict im,
 
     here();
 
-    clu_destroy(clu);
+    // The run retains the environment, not the tile's images.
 
     dw_gettime(&t_deconvolution_end);
     float dt_deconvolution = clockdiff(&t_deconvolution_end,

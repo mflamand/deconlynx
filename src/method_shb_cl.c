@@ -140,13 +140,14 @@ float * deconvolve_shb_cl(float * restrict im,
         }
     }
 
-    clu_env_t * clu = clu_new(s->verbosity, s->cl_device);
     wM = clu_next_fft_size(wM);
     wN = clu_next_fft_size(wN);
     wP = clu_next_fft_size(wP);
     // The compiled FFT must use the expanded grid, not the input dimensions.
-    if(!clu_prepare_kernels(clu, M, N, P, wM, wN, wP)) {
-        clu_destroy(clu);
+    clu_env_t *clu=clu_acquire(&s->cl_plan,s->verbosity,s->cl_device,s->log,
+                               M,N,P,wM,wN,wP);
+    if(!clu) {
+        fprintf(stderr,"OpenCL FFT allocation failed; try smaller tiles.\n");
         exit(EXIT_FAILURE);
     }
 
@@ -378,7 +379,7 @@ float * deconvolve_shb_cl(float * restrict im,
         fim_free(x);
     }
 
-    clu_destroy(clu);
+    // The run retains the environment, not the tile's images.
     fim_tiff_destroy(ftif);
     ftif=NULL;
     return out;

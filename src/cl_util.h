@@ -53,8 +53,10 @@ const char* clGetErrorString(int errorCode);
 
 
 
-typedef struct{
+typedef struct clu_env {
     int verbose;
+    int device_index;
+    size_t grid[6];
     OpenClBuffers *buffers;
     OpenClContext *owner;
     cl_context context;
@@ -87,7 +89,6 @@ typedef struct{
     int prefer_inplace;
 #ifdef VKFFT
     VkFFTApplication vkfft_app;
-    int plan_ready;
 #else
     int clFFT_loaded;
     clfftSetupData fftSetup;
@@ -143,6 +144,9 @@ int clu_prepare_kernels(clu_env_t * clu,
 
 /* Tear down what is crated with clu_new */
 void clu_destroy(clu_env_t * );
+void clu_clear(clu_env_t **);
+clu_env_t *clu_acquire(clu_env_t **,int,int,FILE *,size_t,size_t,size_t,
+                       size_t,size_t,size_t);
 
 
 

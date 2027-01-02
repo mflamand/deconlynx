@@ -471,6 +471,9 @@ int64_t int64_t_max(int64_t a, int64_t b)
 void dw_opts_free(dw_opts ** sp)
 {
     dw_opts * s = sp[0];
+#ifdef OPENCL
+    clu_clear(&s->cl_plan);
+#endif
 #ifdef DW_CUDA
     /* An interrupted tiled run must not flush a partial accumulator. */
     gpu_assembly_discard(&s->cuda_assembly);
@@ -3398,6 +3401,9 @@ int dw_run(dw_opts * s)
     ttags_free(&T);
 
     s->tiling_padding=original_padding;
+#ifdef OPENCL
+    clu_clear(&s->cl_plan);
+#endif
 #ifdef DW_CUDA
     s->tiling_maxSize=original_limit;
     s->cuda_layout_budget=0;

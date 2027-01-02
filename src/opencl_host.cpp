@@ -23,7 +23,17 @@ struct OpenClBuffers {
     std::unique_ptr<Block> head;
 };
 
+// VkFFT's headers stay in the C translation unit. The application storage
+// lives in its environment, but only a successful initialization is adopted.
+struct VkFftPlan {
+    void *app=nullptr;
+    void (*destroy)(void *)=nullptr;
+    void reset() { if(app) destroy(std::exchange(app,nullptr)); }
+    ~VkFftPlan() { reset(); }
+};
+
 struct OpenClContext {
+    VkFftPlan plan;
     struct Kernel {
         clu_kernel_t pair{};
         std::unique_ptr<Kernel> next;
@@ -40,6 +50,7 @@ struct OpenClContext {
     ~OpenClContext() {
         // Finish pending uses before releasing dependent objects.
         if(queue) clFinish(queue);
+        plan.reset();
         kernels.reset();
         buffers.head.reset();
         if(queue) clReleaseCommandQueue(queue);
@@ -72,6 +83,11 @@ clu_kernel_t *dw_cl_kernel(OpenClContext *owner)
     return &node->pair;
 }
 void dw_cl_close(OpenClContext *owner) { delete owner; }
+void dw_cl_plan_take(OpenClContext *owner,void *app,void (*destroy)(void *))
+{
+    owner->plan.destroy=destroy;
+    owner->plan.app=app;
+}
 
 cl_mem dw_cl_buffer(OpenClBuffers *pool,cl_context context,cl_mem_flags flags,
                     size_t bytes,void *host,cl_int *error)

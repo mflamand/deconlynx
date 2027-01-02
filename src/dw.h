@@ -137,6 +137,7 @@ struct _dw_opts{
     struct dw_fft_choices *cuda_choices; /* Timing results only, no GPU allocations. */
     int auto_gpu; /* Runtime choice; also preserve latest-update semantics on fallback. */
     struct dw_gpu_plans *cuda_plans; /* Owned by this run, shared by serial tiles. */
+    struct clu_env *cl_plan; /* At most one compatible OpenCL tile environment. */
     struct dw_assembly *cuda_assembly; /* Non-null only during resident tiled SHB. */
     int overwrite; /* overwrite output if exist */
 

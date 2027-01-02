@@ -1392,6 +1392,38 @@ clu_env_t * clu_new(int verbose, int cl_device)
     return env;
 }
 
+#ifdef VKFFT
+static void release_vkfft(void *app) { deleteVkFFT((VkFFTApplication *)app); }
+#endif
+
+void clu_clear(clu_env_t **slot)
+{
+    if(*slot) clu_destroy(*slot);
+    *slot=NULL;
+}
+
+clu_env_t *clu_acquire(clu_env_t **slot,int verbose,int device,FILE *log,
+                       size_t m,size_t n,size_t p,size_t a,size_t b,size_t c)
+{
+    // Kernels bake in BOTH shapes. Equal padded grids alone are insufficient.
+    size_t key[]={m,n,p,a,b,c};
+    if(*slot && (*slot)->device_index==device &&
+       !memcmp((*slot)->grid,key,sizeof key) && !getenv("DW_DISABLE_CL_REUSE")) {
+        fprintf(log,"OpenCL plan: reused\n");
+        return *slot;
+    }
+    clu_clear(slot);
+    clu_env_t *env=clu_new(verbose,device);
+    if(!clu_prepare_kernels(env,m,n,p,a,b,c)) {
+        clu_destroy(env);
+        return NULL;
+    }
+    env->device_index=device;
+    memcpy(env->grid,key,sizeof key);
+    fprintf(log,"OpenCL plan: created\n");
+    return *slot=env;
+}
+
 int clu_prepare_kernels(clu_env_t * clu,
                          size_t M, size_t N, size_t P,
                          size_t wM, size_t wN, size_t wP)
@@ -1672,7 +1704,7 @@ int clu_prepare_kernels(clu_env_t * clu,
         free(vkfft_cache_file_name);
         return 0;
     }
-    clu->plan_ready=(resFFT==0);
+    if(resFFT==0) dw_cl_plan_take(clu->owner,&clu->vkfft_app,release_vkfft);
     if(resFFT != 0)
     {
         fprintf(stderr, "\n"
@@ -1735,7 +1767,7 @@ void clu_destroy(clu_env_t * clu)
     {
         printf("Clearing up VkFFT\n");
     }
-    if(clu->plan_ready) deleteVkFFT(&clu->vkfft_app);
+    // The context drops its plan after pending queue work has finished.
 #else
     /* Release clFFT library. */
     if(clu->clFFT_loaded)
