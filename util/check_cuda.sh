@@ -18,12 +18,27 @@ export DW_CUDA_FFT_CACHE="$tmp/fft-cache"
 ./check
 # Force a real packed stream, not just the bounded host fallback. Use
 # the same grid on both sides so byte comparison includes all voxels.
+# Compare planned bytes to independent allocation sizes, including cached
+# tiles. Only the packed representation keeps minima and offsets on device.
+check_weight_bytes() {
+    awk '/^CUDA weights:/ {mode=$3; bytes=$4; pending=1}
+         /^CUDA weight accounting:/ {
+             groups=int(($5/4+127)/128)
+             if (!pending || bytes != $11 || $7 != groups*144+8) exit 1
+             if (mode=="dense" && ($9 != 0 || bytes != $5)) exit 1
+             if (mode=="streamed" && ($9 != 0 || bytes != $7)) exit 1
+             if (mode=="packed" && ($9 != groups*8+4 || bytes < $9+4)) exit 1
+             pending=0; seen++
+         }
+         END {if (pending || !seen) exit 1}' "$1"
+}
 for storage in separate shared; do
     for weights in dense packed; do
         file="wide-$storage-$weights.tif"
         DW_CUDA_WORK_BUFFER=$storage DW_CUDA_WEIGHTS=$weights "$gpu" --method shbcuda \
             --cuda-latest --iter 3 --float --threads 2 --verbose 0 --bq 2 --out "$file" wide.tif psf.tif
         grep -q "^CUDA weights: $weights " "$file.log.txt"
+        check_weight_bytes "$file.log.txt"
     done
     cmp "wide-$storage-dense.tif" "wide-$storage-packed.tif"
 done
@@ -31,6 +46,7 @@ done
 wide=(--method shbcuda --cuda-latest --iter 3 --float --threads 2 --verbose 0 --bq 2 wide.tif psf.tif)
 DW_CUDA_PSF_SPECTRUM=packed "$gpu" --out spectrum.tif "${wide[@]}"
 grep -q '^CUDA PSF spectrum: packed ' spectrum.tif.log.txt
+check_weight_bytes spectrum.tif.log.txt
 # The encoded size includes its index and guard. The base already contains
 # scratch and the working spectrum, so neither may be added a second time.
 awk '/^CUDA spectrum selection: .* fit$/ {psf=$6; weights=$8; total=$10; cap=$12}
@@ -261,6 +277,7 @@ for q in 0 2; do
         if grep -q '^CUDA weights:' packed0.tif.log.txt; then exit 1; fi
     else
         test "$(grep -Ec '^CUDA weights: (packed|streamed) ' packed2.tif.log.txt)" -eq 4
+        check_weight_bytes packed2.tif.log.txt
         test "$(grep -c 'weight cache: hit' packed2.tif.log.txt)" -eq 2
         DW_CUDA_WEIGHTS=packed DW_CUDA_WORK_BUFFER=shared DW_DISABLE_WEIGHT_CACHE=1 "$gpu" --out repack.tif "${args[@]}"
         ./check packed2.tif repack.tif | grep -Fx 'relative L2: 0'

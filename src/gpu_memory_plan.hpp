@@ -5,7 +5,7 @@ namespace deconlynx {
 
 // One tile's device storage. Only the cached PSF can be compressed:
 // the working spectrum remains dense, even when it aliases real work.
-// Weights are supplied separately by the caller; scratch is counted once.
+// Boundary weights use the padded real grid. Scratch is counted once.
 struct GpuMemoryPlan {
     FftLayout fft;
     bool shared;
@@ -14,6 +14,49 @@ struct GpuMemoryPlan {
     static constexpr std::size_t add(std::size_t a,std::size_t b) noexcept {
         return b>SIZE_MAX-a?SIZE_MAX:a+b;
     }
+
+    // Weight encoding is independent of PSF storage. The codec handles
+    // whole groups, including the final partially occupied group.
+    struct Weights {
+        std::size_t voxels;
+        static constexpr int group_size=128;
+        static constexpr std::size_t word=sizeof(std::uint32_t);
+        enum class Mode { packed, streamed, rejected };
+        struct Decision { Mode mode; std::size_t bytes; };
+
+        constexpr std::size_t groups() const noexcept {
+            return voxels && voxels<=INT_MAX?1+(voxels-1)/group_size:0;
+        }
+        constexpr std::size_t dense() const noexcept {
+            return groups() && voxels<=SIZE_MAX/sizeof(float)?voxels*sizeof(float):SIZE_MAX;
+        }
+        // One minimum and one offset per group, a terminal offset and
+        // a final guard for the decoder's two-word read.
+        constexpr std::size_t minimum() const noexcept {
+            return groups()?(2*groups()+2)*word:SIZE_MAX;
+        }
+        constexpr std::size_t packed(std::size_t payload_words) const noexcept {
+            if(payload_words>SIZE_MAX/word) return SIZE_MAX;
+            return add(minimum(),payload_words*word);
+        }
+        // Nine bits/voxel INCLUDING per-group metadata. Only the terminal
+        // offset and guard are added separately. Also bounds device staging.
+        constexpr std::size_t reserve() const noexcept {
+            return groups()?groups()*(group_size*9/8)+2*word:SIZE_MAX;
+        }
+        constexpr std::size_t preflight(bool weighted,bool use_packed) const noexcept {
+            return !weighted?0:(use_packed?reserve():dense());
+        }
+        // A finite trial budget is authoritative, even when larger than
+        // reserve(). Only ordinary execution permits host streaming.
+        constexpr Decision choose(std::size_t words,std::size_t limit) const noexcept {
+            const auto bytes=packed(words);
+            if(bytes==SIZE_MAX || bytes>limit) return {Mode::rejected,bytes};
+            if(limit==SIZE_MAX && bytes>reserve()) return {Mode::streamed,reserve()};
+            return {Mode::packed,bytes};
+        }
+    };
+    constexpr Weights weights() const noexcept { return {fft.real.volume()}; }
     constexpr std::size_t dense_psf() const noexcept {
         return fft.spectrum_bytes();
     }

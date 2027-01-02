@@ -196,12 +196,13 @@ weights or a compressed PSF where applicable. Invalid grids return `SIZE_MAX`.
 Check the layout rules without a GPU:
 `c++ -std=c++17 -fsyntax-only util/check_fft_layout.cpp`.
 
-### GPU memory plan: PSF storage
+### GPU memory plan: PSF and boundary weights
 
 [`GpuMemoryPlan`](src/gpu_memory_plan.hpp) uses the FFT layout to count
 one tile's resident buffers. The working spectrum always stays dense.
 Only the cached PSF changes representation. The plan counts shared cuFFT
-scratch once and accepts the weight size from the existing weight policy.
+scratch once. `GpuMemoryPlan::Weights` accounts for the padded real grid
+independently of PSF representation.
 
 - Dense: base + one dense PSF spectrum + weights.
 - Compressed: base + measured PSF index and payload (including the guard
@@ -213,6 +214,20 @@ savings, and base **including** scratch. Add packed PSF and weight bytes
 to that base to reproduce the selection total. Tile assembly and the VRAM
 reserve remain outside this per-tile calculation.
 
+Boundary-weight storage depends on the selected mode:
+
+- BQ 0 needs no weights. Dense weights use one FP32 value per padded voxel.
+- Packed weights use 128-voxel groups, including the final partial group.
+  Each group needs a minimum and an offset. Add a terminal offset, one
+  guard word and the measured payload. The ordinary reservation is 144
+  bytes per group plus 8 bytes, including metadata.
+- If ordinary packing exceeds that reservation, exact FP32 weights stay
+  on the host and only the bounded staging buffer counts against VRAM.
+  A compressed-PSF trial instead uses the actual remaining budget and
+  rejects an oversized stream rather than falling back to host staging.
+
+`CUDA weight accounting` compares dense bytes and the ordinary reservation
+with the allocated device bytes. Metadata is included in the device total.
 Check the budget boundaries without CUDA:
 `c++ -std=c++17 -fsyntax-only util/check_gpu_memory_plan.cpp`.
 

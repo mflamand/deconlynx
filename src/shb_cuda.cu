@@ -71,6 +71,8 @@ using grid=VolumeShape; // The planner's grid is a logical real-space shape.
 
 using deconlynx::FftLayout;
 using deconlynx::GpuMemoryPlan;
+using WeightPlan=GpuMemoryPlan::Weights;
+static_assert(sizeof(unsigned)==WeightPlan::word && sizeof(float)==WeightPlan::word);
 static_assert(sizeof(cufftComplex)==2*sizeof(float));
 
 // Roles swap each iteration, but the two allocations never change owners.
@@ -199,7 +201,7 @@ size_t gpu_free_bytes(void)
 // replace only the corresponding dense terms with their measured sizes.
 enum work_policy { AUTO_WORK, SEPARATE_WORK, SHARED_WORK };
 // The C caller passes this opaque layout token back to gpu_start.
-constexpr int shared_bit=1, packed_bit=2, group_size=128;
+constexpr int shared_bit=1, packed_bit=2, group_size=WeightPlan::group_size;
 enum weight_policy { AUTO_WEIGHTS, DENSE_WEIGHTS, PACKED_WEIGHTS };
 static weight_policy weight_mode()
 {
@@ -209,12 +211,6 @@ static weight_policy weight_mode()
     if(!std::strcmp(v,"packed")) return PACKED_WEIGHTS;
     fprintf(stderr,"DW_CUDA_WEIGHTS must be auto, dense or packed\n");
     exit(EXIT_FAILURE);
-}
-// Reserve nine bits/voxel including metadata, rounded for partial blocks.
-// This is a hard cap, not an assumption about the PSF's compressibility.
-static size_t weight_cap(size_t total)
-{
-    return ((total+group_size-1)/group_size)*144+8;
 }
 static work_policy policy()
 {
@@ -249,7 +245,7 @@ static size_t compact_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b
     const FftLayout fft{VolumeShape::from(m,n,p),VolumeShape::from(a,b,c)};
     if(!fft.valid()) return SIZE_MAX;
     GpuMemoryPlan plan{fft,true};
-    const size_t weights=packed?weight_cap(fft.real.volume()):(weighted?fft.real_bytes():0);
+    const size_t weights=plan.weights().preflight(weighted,packed);
     const auto bytes=plan.dense(weights);
     if(bytes==SIZE_MAX || bytes>budget) return bytes;
     plan.scratch=estimate_scratch(fft.real);
@@ -364,8 +360,8 @@ public:
         CUDA(bind_volume(t.estimate_a,g.x,shape_));
         CUDA(bind_volume(t.estimate_b,g.prev,shape_));
         if(weighted && !packed){
-            CUDA(bind_buffer(t.weights,g.weight,g.total));
-            g.weight_bytes=t.weights.bytes();
+            g.weight_bytes=WeightPlan{shape_.volume()}.dense();
+            CUDA(bind_buffer(t.weights,g.weight,g.weight_bytes/sizeof(float)));
         }
         CUDA(allocate_transform());
     }
@@ -573,7 +569,11 @@ size_t gpu_fixed_grid(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
                bool(g->weight)==bool(weighted) &&
                (mode==AUTO_WORK || bool(g->row_extra)==(mode==SHARED_WORK))){
                 *shared=(g->row_extra!=0) | (g->packed?packed_bit:0);
-                return g->required+(g->packed && !g->compressed.words?weight_cap(g->total):g->weight_bytes);
+                // An ordinary cached tile can be repacked for a different
+                // PSF. Only a resident PSF trial guarantees measured bytes.
+                const auto bytes=g->packed && !g->compressed.words?
+                    WeightPlan{size_t(g->total)}.reserve():g->weight_bytes;
+                return GpuMemoryPlan::add(g->required,bytes);
             }
         }
         gpu_release_plans(slot);
@@ -908,11 +908,12 @@ size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
         auto g=ws.view();
         int device;
         CUDA(cudaGetDevice(&device));
-        if(ws.device()==device && ws.same_input(m,n,p) && g->required+g->weight_bytes<=cap){
+        const auto resident=GpuMemoryPlan::add(g->required,g->weight_bytes);
+        if(ws.device()==device && ws.same_input(m,n,p) && resident!=SIZE_MAX && resident<=cap){
             *a=g->a; *b=g->b; *c=g->c;
             if(shared) *shared=packed_bit|shared_bit;
             fprintf(log,"CUDA FFT resident spectrum: %dx%dx%d\n",g->a,g->b,g->c);
-            return g->required+g->weight_bytes;
+            return resident;
         }
         gpu_release_plans(slot);
     }
@@ -931,7 +932,8 @@ size_t gpu_choose_grid(dw_fft_choices **cache,dw_gpu_plans **slot,
         first=!first;
         bytes=choose_storage(cache,slot,m,n,p,a,b,c,bq,cap,timing,log,shared,first);
     }
-    if(first && bytes!=SIZE_MAX) fprintf(log,"CUDA FFT: lossless weight budget %zu bytes\n",weight_cap(size_t(*a)*(*b)*(*c)));
+    if(first && bytes!=SIZE_MAX) fprintf(log,"CUDA FFT: lossless weight budget %zu bytes\n",
+        WeightPlan{grid::from(*a,*b,*c).volume()}.reserve());
     return bytes;
 }
 
@@ -1105,6 +1107,14 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     if(weighted && !weights) prepare_weights(*ws.tile());
     if(log && weighted) fprintf(log,"CUDA weights: %s %zu bytes\n",
         g->host_weights?"streamed":packed?"packed":"dense",g->weight_bytes);
+    if(log && weighted){
+        const auto plan=WeightPlan{fft.real.volume()};
+        const auto &t=*ws.tile();
+        // Compare against actual owners, excluding the host FP32 copy.
+        fprintf(log,"CUDA weight accounting: dense %zu reserve %zu metadata %zu device %zu\n",
+                plan.dense(),plan.reserve(),t.minimum.bytes()+t.offset.bytes(),
+                t.minimum.bytes()+t.offset.bytes()+t.weights.bytes());
+    }
     if(profile){
         CUDA(cudaStreamSynchronize(0));
         gpu_profile_mark(profile,"weights");
@@ -1276,11 +1286,12 @@ static bool prepare_weights(GpuTile &tile,size_t limit)
     if(!g.packed) return true;
     // A changed PSF invalidates the old stream, even on an identical grid.
     release_weights(tile);
-    int n=1+(g.total-1)/group_size;
+    const WeightPlan weights{size_t(g.total)};
+    const int n=int(weights.groups());
     // A trial must reject the grid rather than silently streaming weights:
     // this is the actual remaining capacity after packing the spectrum.
     if(limit!=SIZE_MAX){
-        if((2ull*n+2)*sizeof(unsigned)>limit ||
+        if(weights.minimum()>limit ||
            bind_buffer(tile.minimum,g.minimum,n)!=cudaSuccess ||
            bind_buffer(tile.offset,g.offset,n+1)!=cudaSuccess) return false;
     } else {
@@ -1298,10 +1309,10 @@ static bool prepare_weights(GpuTile &tile,size_t limit)
         words+=length;
     }
     offsets[n]=words;
-    // One sentinel word makes the final two-word funnel read safe.
-    g.weight_bytes=4ull*(size_t(words)+2ull*n+2);
-    if(g.weight_bytes>limit) return false;
-    if(limit==SIZE_MAX && g.weight_bytes>weight_cap(g.total)){
+    const auto choice=weights.choose(words,limit);
+    g.weight_bytes=choice.bytes;
+    if(choice.mode==WeightPlan::Mode::rejected) return false;
+    if(choice.mode==WeightPlan::Mode::streamed){
         // Irregular PSFs can defeat compression. Keep the exact floats in
         // host RAM and upload bounded chunks, never consume the 7% reserve.
         release_weights(tile);
@@ -1310,7 +1321,7 @@ static bool prepare_weights(GpuTile &tile,size_t limit)
         size_t pitch=sizeof(float)*size_t(g.a);
         CUDA(cudaMemcpy2D(g.host_weights,pitch,g.work,pitch+sizeof(float)*g.row_extra,
                           pitch,size_t(g.b)*g.c,cudaMemcpyDeviceToHost));
-        g.weight_bytes=weight_cap(g.total);
+        g.weight_bytes=choice.bytes;
         CUDA(bind_buffer(tile.weights,g.weight,g.weight_bytes/sizeof(float)));
         return true;
     }
@@ -1335,11 +1346,11 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
     const FftLayout fft{input,d};
     if(!fft.valid() || d.x<key.m || d.y<key.n || d.z<key.p)
         return SIZE_MAX;
-    size_t total=d.volume(), freq=fft.spectrum().volume();
+    size_t freq=fft.spectrum().volume();
     GpuMemoryPlan memory{fft,true};
     // Both streams need metadata and a guard even for a constant volume.
     const size_t min_psf=psf_cache::table_bytes(unsigned(freq))+sizeof(unsigned);
-    const size_t min_weights=(2*((total+group_size-1)/group_size)+2)*sizeof(unsigned);
+    const size_t min_weights=memory.weights().minimum();
     size_t live=dw_cuda_budget(gpu_free_bytes());
     if(live<cap) cap=live;
     if(!memory.pack_limit(cap,min_psf,min_weights)) return SIZE_MAX;
