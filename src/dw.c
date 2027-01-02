@@ -377,7 +377,6 @@ dw_opts * dw_opts_new(void)
     s->overwrite = 0;
     s->tiling_maxSize = -1;
     s->tiling_padding = 20;
-    s->cuda_latest = 0;
     s->cuda_profile = 0;
     s->cuda_assembly = NULL;
     s->cuda_tile_count = 0;
@@ -983,7 +982,6 @@ dw_init_status dw_opts_validate_and_init(dw_opts * s)
 int dw_opts_enable_gpu(dw_opts * s)
 {
     if(s->method != DW_METHOD_SHB) return EXIT_SUCCESS;
-    s->auto_gpu=1;
     // Resolve the backend before allocating image or FFT buffers. Never
     // restart an in-progress reconstruction after a processing error.
     DwCudaProbe cuda=NULL;
@@ -1024,7 +1022,6 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
 
     struct option longopts[] = {
 #ifdef DW_CUDA
-        { "cuda-latest",no_argument, NULL, 1001 },
         { "cuda-profile",no_argument, NULL, 1003 },
         { "cuda-fft-auto",no_argument, NULL, 1002 },
 #endif
@@ -1090,9 +1087,6 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
                             longopts, NULL)) != -1)
     {
         switch(ch) {
-        case 1001:
-            s->cuda_latest=1;
-            break;
         case 1003:
             s->cuda_profile=1;
             break;
@@ -1355,7 +1349,6 @@ void dw_argparsing(int argc, char ** argv, dw_opts * s)
     }
 
     // Parse all options first: an explicit method wins in either argument order.
-    if(auto_gpu && !explicit_method) s->auto_gpu=1;
     if(s->nIter!=0){
         if(auto_gpu && !explicit_method) dw_opts_enable_gpu(s);
 #ifdef DW_CUDA
@@ -1704,7 +1697,6 @@ void dw_usage(__attribute__((unused)) const int argc, char ** argv, const dw_opt
     printf("  --test\n\t"
            "Run unit tests\n");
 #ifdef DW_CUDA
-    printf("  --cuda-latest\n\tSave the latest update with shbcuda or --gpu, including fallback.\n");
     printf("  --cuda-profile\n\tLog host phases and CUDA event timings when using CUDA.\n");
     printf("  --cuda-fft-auto\n\tTune FFT grids within the first fitting CUDA layout (bq 1/2); results may change.\n");
 #endif
@@ -2429,7 +2421,7 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
             // changes plans. Offset correction and clipping happen on CUDA.
             profile_host(s,&stamp,NULL);
             gpu_assembly_add(s->cuda_assembly,s->cuda_plans,T->tiles[tt]->pos,
-                             T->tiles[tt]->xpos,s->offset,!s->cuda_latest,s->cuda_profile);
+                             T->tiles[tt]->xpos,s->offset,s->cuda_profile);
             profile_host(s,&stamp,"assemble");
             continue;
         }
@@ -3053,13 +3045,6 @@ int dw_run(dw_opts * s)
     struct timespec profile_stamp;
     if(s->cuda_profile && s->method!=DW_METHOD_SHBCUDA)
         fprintf(s->log,"CUDA profile skipped: non-CUDA backend\n");
-    if(s->cuda_latest){
-        if(s->method!=DW_METHOD_SHBCUDA && !s->auto_gpu){
-            fprintf(stderr,"--cuda-latest requires --method shbcuda or --gpu\n");
-            exit(EXIT_FAILURE);
-        }
-        fprintf(s->log,"SHB output: latest completed update\n");
-    }
 
     if(s->verbosity > 1)
     {

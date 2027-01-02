@@ -67,18 +67,17 @@ struct CudaShbEngine {
         gpu_profile_mark(monitor->profile,"iterations");
         float *out=nullptr;
         const auto &d=plan;
-        // Iteration diagnostics always use current, but legacy final output
-        // selects previous unless --cuda-latest was requested.
+        // Cropping and tiled assembly must use the same update as diagnostics.
         if(job.resident) {
             std::fprintf(job.log,"CUDA final readback: resident tile\n");
         } else if(job.full) {
             if(!x) x=dw_host_alloc(v.current,d.a,d.b,d.c);
-            gpu_read(gpu,x,!job.latest);
+            gpu_read(gpu,x);
             std::fprintf(job.log,"CUDA final readback: padded %zu bytes\n",
                          dw_host_count(d.a,d.b,d.c)*sizeof(float));
         } else {
             out=dw_host_alloc(v.scratch,job.m,job.n,job.p);
-            gpu_read_cropped(gpu,out,!job.latest);
+            gpu_read_cropped(gpu,out);
             std::fprintf(job.log,"CUDA final readback: cropped %zu bytes\n",
                          dw_host_count(job.m,job.n,job.p)*sizeof(float));
         }
@@ -132,7 +131,7 @@ struct DeconvolutionSession {
         }
     }
     float *execute(ShbCpuKernel *,_dw_opts *,int64_t,int64_t,int64_t,
-                   float **,float **,int,bool,bool);
+                   float **,float **,int,bool);
 };
 
 #ifdef DW_CUDA
@@ -250,7 +249,7 @@ struct CpuShbEngine {
 
 float *DeconvolutionSession::execute(ShbCpuKernel *kernel,_dw_opts *options,
     int64_t a,int64_t b,int64_t c,float **x,float **xp,int interval,
-    bool benchmark,bool latest)
+    bool benchmark)
 {
     CpuShbEngine cpu{volumes,kernel,a,b,c};
     iterate(options,interval,benchmark,[&](double alpha) {
@@ -262,7 +261,7 @@ float *DeconvolutionSession::execute(ShbCpuKernel *kernel,_dw_opts *options,
         return error;
     },[&](int index,float error,bool dump) {
 #ifdef DW_CUDA
-        if(cuda.gpu) gpu_read(cuda.gpu,*x,0);
+        if(cuda.gpu) gpu_read(cuda.gpu,*x);
 #endif
         if(dump) dw_shb_dump(kernel,&volumes,*x,index);
         else dw_shb_benchmark(kernel,*x,index,error);
@@ -270,14 +269,13 @@ float *DeconvolutionSession::execute(ShbCpuKernel *kernel,_dw_opts *options,
 #ifdef DW_CUDA
     if(cuda.gpu) return cuda.finish(volumes,*x);
 #endif
-    // Selecting legacy output does not advance the update counter.
-    if(!latest) state.rotate(volumes,x,xp);
+    // The step already rotated the buffers. A second rotation would lose update N.
     return nullptr;
 }
 
 float *dw_shb_execute(DeconvolutionSession *session,ShbCpuKernel *kernel,
     _dw_opts *options,int64_t a,int64_t b,int64_t c,float **x,float **xp,
-    int interval,int benchmark,int latest)
+    int interval,int benchmark)
 {
-    return session->execute(kernel,options,a,b,c,x,xp,interval,benchmark,latest);
+    return session->execute(kernel,options,a,b,c,x,xp,interval,benchmark);
 }

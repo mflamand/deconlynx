@@ -20,7 +20,7 @@ dw_assembly *gpu_assembly_new(int64_t,int64_t,int64_t,size_t,FILE *);
 dw_assembly *gpu_plan_assembly(int64_t,int64_t,int64_t,size_t,size_t,size_t *,FILE *);
 void gpu_assembly_weights(dw_assembly *,const int64_t *,const int64_t *);
 void gpu_assembly_add(dw_assembly *,const dw_gpu_plans *,const int64_t *,const int64_t *,
-                      float offset,int previous,int profile);
+                      float offset,int profile);
 /* Finish consumes the handle. Discard clears an unfinished slot without output. */
 void gpu_assembly_finish(dw_assembly *,const char *);
 void gpu_assembly_discard(dw_assembly **);
@@ -56,8 +56,8 @@ dw_gpu *gpu_start(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
                   const float *,const float *,float flat_value,int,const void *,dw_psf_key,int psf_hit,
                   dw_gpu_plans **,FILE *,dw_profile *,int shared);
 double gpu_step(dw_gpu *,double,float,int,int,dw_profile *);
-void gpu_read(dw_gpu *,float *,int);
-void gpu_read_cropped(dw_gpu *,float *,int previous);
+void gpu_read(dw_gpu *,float *);
+void gpu_read_cropped(dw_gpu *,float *);
 #ifdef __cplusplus
 }
 #endif

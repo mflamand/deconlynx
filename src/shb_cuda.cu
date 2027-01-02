@@ -469,9 +469,9 @@ __device__ static float ramp(int4 r,int x)
 
 // Rebuild the view after SHB swaps pointers. Both assembly and readback
 // take the low corner and retain the full FFT row and slice strides.
-static VolumeView<float> estimate_view(const dw_gpu &g,bool previous,bool crop)
+static VolumeView<float> estimate_view(const dw_gpu &g,bool crop)
 {
-    auto full=VolumeView<float>::contiguous(previous?g.prev:g.x,{g.a,g.b,g.c},g.total);
+    auto full=VolumeView<float>::contiguous(g.x,{g.a,g.b,g.c},g.total);
     auto result=crop?full.subview(0,0,0,{g.m,g.n,g.p}):full;
     if(!result) CUDA(cudaErrorInvalidValue);
     return result;
@@ -507,11 +507,11 @@ void gpu_assembly_weights(dw_assembly *a,const int64_t *pos,const int64_t *ext)
 }
 
 void gpu_assembly_add(dw_assembly *a,const dw_gpu_plans *plans,const int64_t *pos,
-                      const int64_t *ext,float offset,int previous,int profile)
+                      const int64_t *ext,float offset,int profile)
 {
     auto g=plans->workspace.view();
     roi r=region(pos,ext);
-    auto src=estimate_view(*g,previous,true).as_const();
+    auto src=estimate_view(*g,true).as_const();
     if(r.w!=src.shape().x || r.h!=src.shape().y) CUDA(cudaErrorInvalidValue);
     int count=int(src.shape().volume());
     blend<false><<<blocks(count),threads>>>(a->accumulator.view(),r,src,offset,count);
@@ -1525,7 +1525,7 @@ double gpu_step(dw_gpu *g,double alpha,float bg,int positive,int idiv,dw_profile
     CUDA(cudaGetLastError());
     edge(profile,9);
     // The update was written to prev. Swap pointers instead of copying an
-    // entire 3-D image, leaving both output conventions available to gpu_read.
+    // entire 3-D image. Readback always uses the current estimate.
     std::swap(g->x,g->prev);
     double error;
     CUDA(cudaMemcpy(&error,g->error,sizeof(error),cudaMemcpyDeviceToHost));
@@ -1540,17 +1540,17 @@ double gpu_step(dw_gpu *g,double alpha,float bg,int positive,int idiv,dw_profile
     return float(error/(g->m*g->n*g->p));
 }
 
-void gpu_read(dw_gpu *g,float *dst,int previous)
+void gpu_read(dw_gpu *g,float *dst)
 {
-    const auto src=estimate_view(*g,previous,false);
+    const auto src=estimate_view(*g,false);
     CUDA(cudaMemcpy(dst,src.data(),src.shape().bytes<float>(),cudaMemcpyDeviceToHost));
 }
 
-void gpu_read_cropped(dw_gpu *g,float *dst,int previous)
+void gpu_read_cropped(dw_gpu *g,float *dst)
 {
     // fim_subregion takes the low corner, not a centered crop. If only Z
     // is padded the requested planes already form a single contiguous span.
-    const auto src=estimate_view(*g,previous,true);
+    const auto src=estimate_view(*g,true);
     const auto shape=src.shape();
     if(src.is_contiguous()){
         CUDA(cudaMemcpy(dst,src.data(),shape.bytes<float>(),cudaMemcpyDeviceToHost));

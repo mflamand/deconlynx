@@ -104,7 +104,7 @@ backend or change the FFT optimizer. CPU and OpenCL skip profiling.
 For example:
 
 ```bash
-deconlynx --gpu --cuda-profile --cuda-fft-auto --cuda-latest --iter 50 --bq 2 --float --out result.tif image.tif psf.tif
+deconlynx --gpu --cuda-profile --cuda-fft-auto --iter 50 --bq 2 --float --out result.tif image.tif psf.tif
 ```
 
 In the output log, sum each `PROFILE host` phase in seconds across tiles.
@@ -135,8 +135,7 @@ before processing, not after an allocation or kernel error during a run.
   platforms), falling back to CPU. CUDA_VISIBLE_DEVICES controls CUDA visibility.
 - Set DW_DISABLE_CUDA=1 or DW_DISABLE_OPENCL=1 to skip that automatic probe.
   Unset these variables for normal operation. Explicit methods ignore them.
-- In CUDA-enabled builds, --gpu --cuda-latest saves update N on all three
-  paths. Without this flag, SHB retains its historical previous-update output.
+- All SHB backends save update N for --iter N, including automatic fallback.
 
 ## Native Windows build
 
@@ -205,8 +204,7 @@ CPU: TIFF I/O, PSF cropping and normalization, image sum and stopping logic.
 GPU: flat SHB initialization, PSF padding, peak alignment and FFT, boundary weights, resident
 iterates, extrapolation, forward and adjoint 3D
 cuFFT convolutions, ratio, error reduction and positivity. The final buffer swap
-matches upstream CPU SHB, which returns the previous iterate. Specify multiple
-iterations explicitly. This is not a port of the separate unaccelerated RL method.
+puts the completed update in the current slot. The separate RL method is unchanged.
 
 For positive boundary quality, CUDA fills the support mask in the existing work
 buffer, applies adjoint convolution, normalizes, then takes the reciprocal only
@@ -358,7 +356,7 @@ centering, iteration buffers and readback keep their logical dimensions.
 The `CUDA work buffer:` log reports bytes saved versus separate storage
 on the same grid. Different tuned grids can change rounding or boundary
 behavior. For a fixed-grid comparison, disable tuning and use the same
-explicit tile size, BQ, background and iteration convention in both runs.
+explicit tile size, BQ, background and iteration count in both runs.
 
 ## GPU workspace and boundary weights
 
@@ -435,12 +433,10 @@ reservation against other applications. --tilesize N overrides selection;
 padding per internal tile side. --tilepad N overrides this. Untiled jobs
 have zero tile padding regardless of BQ or FFT tuning.
 
-Use --cuda-latest to save update N after --iter N. Without it the upstream
-SHB convention returns N-1. To validate N updates against the original CPU
-binary, request N+1 there. Example:
+Use the same iteration count for CUDA, OpenCL and CPU. Example:
 
 ```bash
-~/dw-build-cuda/deconlynx --method shbcuda --cuda-latest --iter 50 --float \
+~/dw-build-cuda/deconlynx --method shbcuda --iter 50 --float \
   --threads 10 --noplan --bq 1 --tilepad 32 --out result50.tif image.tif psf.tif
 ```
 

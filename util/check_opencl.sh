@@ -40,10 +40,10 @@ for method in shbcl2 shbcl; do
 done
 export DW_DISABLE_CUDA=1
 for n in 1 2 3; do
-    run "latest$n" --gpu --cldevice 0 --cuda-latest --iter "$n"
-    cmp "latest$n.tif" "shbcl2$((n+1)).tif"
+    run "latest$n" --gpu --cldevice 0 --iter "$n"
+    cmp "latest$n.tif" "shbcl2$n.tif"
 done
 export DW_DISABLE_OPENCL=1
-run fallback --gpu --cuda-latest --iter 3
-run cpu --method shb --iter 4
+run fallback --gpu --iter 3
+run cpu --method shb --iter 3
 cmp fallback.tif cpu.tif

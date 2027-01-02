@@ -24,7 +24,7 @@ With the Linux executable on PATH, supply a TIFF stack and its point
 spread function (PSF). This example requests 50 updates and float output:
 
 ```bash
-deconlynx --gpu --cuda-latest --iter 50 --float --out result.tif image.tif psf.tif
+deconlynx --gpu --iter 50 --float --out result.tif image.tif psf.tif
 ```
 
 On Linux and WSL2, `dw` is a relative symlink to `deconlynx`. Keep both
@@ -142,11 +142,12 @@ borrows pointers and swaps the owners' roles after each CPU update. The
 result passes back to C for `fim_free`; a GPU-resident tile returns no host
 image. FFT spectra and the caller's input are not owned by these slots.
 
-On Linux/WSL with the build dependencies installed, compare two builds on
+On Linux/WSL with the build dependencies installed, compare two latest-only builds on
 synthetic stacks and test the allocator independently from the repository root:
 
 ```bash
-bash util/check_host_shb.sh /path/to/previous/deconlynx /path/to/new/deconlynx
+bash util/check_host_shb.sh /path/to/cpu/deconlynx /path/to/cuda/deconlynx
+bash util/check_shb_updates.sh /path/to/cuda/deconlynx shb shbcuda
 cc -std=gnu17 -O1 -DNDEBUG -DUNIX -fopenmp -ffunction-sections -fdata-sections \
   -fsanitize=address,undefined -Isrc/kdtree/include -Isrc/trafo/src \
   -c src/fim.c -o /tmp/deconlynx-fim-test.o
@@ -286,10 +287,9 @@ PSF cache and assembly so a resident result remains valid until consumed.
 - `IterationMonitor` uses the existing convergence rules and owns per-tile
   profiling. Iteration dumps sample before the update; TSV samples after it.
 
-Legacy SHB returns the previous estimate. For a fixed count, compare
-`--cuda-latest --iter N` with explicit CPU SHB at N+1 iterations. Check
-both odd and even counts to catch swapped output buffers. See the
-[output convention draft](ITERATION_OUTPUT.md) for proposed future flags.
+SHB always returns the last completed update. With `--iter 50`, all backends
+return update 50, including automatic fallback and individual tiles. See the
+[iteration output convention](ITERATION_OUTPUT.md) for validation details.
 
 ### OpenCL execution
 
@@ -440,14 +440,14 @@ Replace `--gpu` in the example with one of these options:
 An explicit `--method` overrides `--gpu` regardless of argument order.
 If the requested GPU method is unavailable, Deconwolf reports an error
 instead of switching backends. See [runtime selection](CUDA-WSL.md#runtime-selection)
-for diagnostic switches and the `--cuda-latest` iteration convention.
+for diagnostic switches and the SHB iteration convention.
 
 ### Experimental CUDA FFT tuning
 
 Add `--cuda-fft-auto` to a CUDA-enabled build, for example:
 
 ```sh
-deconlynx --gpu --cuda-fft-auto --cuda-latest --iter 50 --float --noplan --bq 1 --out tuned.tif image.tif psf.tif
+deconlynx --gpu --cuda-fft-auto --iter 50 --float --noplan --bq 1 --out tuned.tif image.tif psf.tif
 ```
 
 Without an explicit `--tilesize`, CUDA SHB tries the **whole image first**
@@ -525,7 +525,7 @@ Run the same settings with your own image and PSF. Leave `--tilesize`
 unset, since an explicit layout bypasses automatic PSF compression.
 
 ```sh
-deconlynx --gpu --cuda-profile --cuda-latest --cuda-fft-auto --iter 50 --float --threads 10 --noplan --bq 2 --verbose 0 --out result.tif image.tif psf.tif
+deconlynx --gpu --cuda-profile --cuda-fft-auto --iter 50 --float --threads 10 --noplan --bq 2 --verbose 0 --out result.tif image.tif psf.tif
 ```
 
 | 92-plane run | Measurement |
@@ -582,7 +582,7 @@ The separate `--noplan` option controls FFTW, not cuFFT tuning.
 
 If you use DeconLynx in research, cite the original Deconwolf paper[^1]
 and identify the DeconLynx commit you ran. For reproducibility, record the
-selected backend, iteration convention, boundary quality, FFT grid and
+selected backend, completed update count, boundary quality, FFT grid and
 tile layout from the run log. See [AUTHORS.md](AUTHORS.md) for attribution
 and [LICENSE](LICENSE) for the GNU GPL version 3 terms.
 

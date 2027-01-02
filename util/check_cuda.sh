@@ -36,14 +36,14 @@ for storage in separate shared; do
     for weights in dense packed; do
         file="wide-$storage-$weights.tif"
         DW_CUDA_WORK_BUFFER=$storage DW_CUDA_WEIGHTS=$weights "$gpu" --method shbcuda \
-            --cuda-latest --iter 3 --float --threads 2 --verbose 0 --bq 2 --out "$file" wide.tif psf.tif
+            --iter 3 --float --threads 2 --verbose 0 --bq 2 --out "$file" wide.tif psf.tif
         grep -q "^CUDA weights: $weights " "$file.log.txt"
         check_weight_bytes "$file.log.txt"
     done
     cmp "wide-$storage-dense.tif" "wide-$storage-packed.tif"
 done
 # Same FFT grid, different PSF storage: all output bits must survive.
-wide=(--method shbcuda --cuda-latest --iter 3 --float --threads 2 --verbose 0 --bq 2 wide.tif psf.tif)
+wide=(--method shbcuda --iter 3 --float --threads 2 --verbose 0 --bq 2 wide.tif psf.tif)
 DW_CUDA_PSF_SPECTRUM=packed "$gpu" --out spectrum.tif "${wide[@]}"
 grep -q '^CUDA PSF spectrum: packed ' spectrum.tif.log.txt
 check_weight_bytes spectrum.tif.log.txt
@@ -88,12 +88,11 @@ for q in 0 1 2; do
     printf 'bq=%s ' "$q"
     ./check "cpu$q.tif" "gpu$q.tif"
 done
-# One historical pass returns the initial estimate. The latest convention
-# returns update one. Exercise the deferred output and diagnostic buffers.
+# Check the first completed update with and without diagnostic readback.
 args=(--method shbcuda --iter 1 --float --threads 2 --verbose 0 --bq 2 image.tif psf.tif)
-for mode in previous latest; do
+for mode in plain trace; do
     extra=()
-    if [[ $mode == latest ]]; then extra=(--cuda-latest --tsv trace.tsv); fi
+    if [[ $mode == trace ]]; then extra=(--tsv trace.tsv); fi
     "$gpu" --out "$mode-flat.tif" "${extra[@]}" "${args[@]}"
     DW_DISABLE_CUDA_INIT=1 "$gpu" --out "$mode-host.tif" "${extra[@]}" "${args[@]}"
     grep -q '^SHB initialization: host upload' "$mode-host.tif.log.txt"
@@ -110,23 +109,23 @@ DW_DISABLE_CUDA_PSF=1 "$gpu" --out tie_host.tif "${args[@]}"
 grep -q '^PSF transform: cuFFT' tie_gpu.tif.log.txt
 grep -q '^PSF transform: FFTW' tie_host.tif.log.txt
 ./check tie_host.tif tie_gpu.tif
-# Upstream returns the preceding update; compare like with like.
-"$gpu" --method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 --out latest.tif image.tif psf.tif
+# Compare equal update counts across CPU, GPU and automatic fallback.
+"$gpu" --method shbcuda --iter 12 --float --threads 2 --verbose 0 --bq 2 --out latest.tif image.tif psf.tif
 ./check cpu2.tif latest.tif
 # Profiling must not change the selected iterate or leak into normal logs.
 ! grep -q '^PROFILE ' latest.tif.log.txt || exit 1
-"$gpu" --method shbcuda --cuda-profile --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 --out profiled.tif image.tif psf.tif
-grep -q '^PROFILE steps 11$' profiled.tif.log.txt
+"$gpu" --method shbcuda --cuda-profile --iter 12 --float --threads 2 --verbose 0 --bq 2 --out profiled.tif image.tif psf.tif
+grep -q '^PROFILE steps 12$' profiled.tif.log.txt
 grep -q '^PROFILE gpu forward ' profiled.tif.log.txt
 grep -q '^PROFILE host readback ' profiled.tif.log.txt
 ./check latest.tif profiled.tif
 # Full diagnostics must still expose the padded grid and the same final ROI.
-"$gpu" --method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 --fulldump --out dump.tif image.tif psf.tif
+"$gpu" --method shbcuda --iter 12 --float --threads 2 --verbose 0 --bq 2 --fulldump --out dump.tif image.tif psf.tif
 test -s fulldump.tif
 grep -q '^CUDA final readback: padded ' dump.tif.log.txt
 ./check latest.tif dump.tif
-# Eleven latest updates must match twelve historical passes on every route.
-auto=(--gpu --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq 2 image.tif psf.tif)
+# Automatic selection must not change the number of completed updates.
+auto=(--gpu --iter 12 --float --threads 2 --verbose 0 --bq 2 image.tif psf.tif)
 "$gpu" --out auto.tif "${auto[@]}"
 grep -q '^method: .*CUDA' auto.tif.log.txt
 ./check cpu2.tif auto.tif
@@ -268,7 +267,7 @@ test "$(grep -c 'Tile buffers: reused; weight cache: miss' fresh.tif.log.txt)" -
 ./check tiled_gpu.tif fresh.tif
 # Odd update counts swap the iterate pointers before the next tile starts.
 for q in 0 2; do
-    args=(--method shbcuda --cuda-latest --iter 11 --float --threads 2 --verbose 0 --bq "$q" --tilesize 40 --tilepad 5 image.tif psf.tif)
+    args=(--method shbcuda --iter 11 --float --threads 2 --verbose 0 --bq "$q" --tilesize 40 --tilepad 5 image.tif psf.tif)
     "$gpu" --out "reuse$q.tif" "${args[@]}"
     # An odd update count swaps current and previous. On the next tile,
     # the host seed must upload to the current owner, not always estimate A.

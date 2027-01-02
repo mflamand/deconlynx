@@ -5,7 +5,7 @@ VkFFT 1.3.4. These are single CLI wall times from successive development
 builds, not controlled throughput estimates. Cache warmth and concurrent
 host activity differed. No raw images or image paths are included.
 
-## Full-stack checks
+## Full-stack checks (historical, before latest-only output)
 
 Both 39-plane datasets used the same PSF, BQ 2, flat initialization, float
 output, 10 threads, --noplan and --iter 3 with legacy output (estimate 2).

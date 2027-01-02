@@ -103,10 +103,8 @@ void dw_shb_dump(ShbCpuKernel *k,dw_shb_volumes *host,float *x,int index)
     dw_opts *s=k->options;
     float *temp=dw_host_take(host->scratch,
         fim_subregion(x,k->a,k->b,k->c,k->m,k->n,k->p),k->m,k->n,k->p);
-    if(s->offset>0) {
-        fim_add_scalar(temp,k->m*k->n*k->p,-s->offset);
-        fim_project_positive(k->im,k->m*k->n*k->p);
-    }
+    // Match the untiled final crop and OpenCL snapshots. Diagnostics must
+    // neither shift intensities nor modify the input used by later steps.
     char *name=gen_iterdump_name(s,index);
     if(s->outFormat==32)
         fim_tiff_write_float(k->ftif,name,temp,NULL,k->m,k->n,k->p);
@@ -232,7 +230,7 @@ float * dw_shb_run(float * restrict im,
         int tiles=s->cuda_tile_count?s->cuda_tile_count:1;
         const ShbCudaConfig job={M,N,P,&s->cuda_choices,s->borderQuality,
             s->cuda_fft_auto,tiles,tiles>1?s->tiling_padding:0,cap,&s->cuda_plans,
-            s->log,s->cuda_profile,s->cuda_latest,s->cuda_assembly!=NULL,
+            s->log,s->cuda_profile,s->cuda_assembly!=NULL,
             s->fulldump || getenv("DW_DISABLE_CUDA_CROP")};
         if(!dw_shb_plan(host->session,&job,&wM,&wN,&wP)){
             fprintf(stderr,"CUDA: no safe work buffer for this grid; reduce tile size or free VRAM\n");
@@ -439,7 +437,7 @@ float * dw_shb_run(float * restrict im,
 #endif
     ShbCpuKernel cpu={ff,im,cK,W,M,N,P,wM,wN,wP,s,ftif};
     float *out=dw_shb_execute(host->session,&cpu,s,wM,wN,wP,&x,&xp,
-                              s->iterdump,s->tsv!=NULL,s->auto_gpu && s->cuda_latest);
+                              s->iterdump,s->tsv!=NULL);
 
     /* Drop large unused images before allocating the final crop. */
     dw_host_reset(host->previous);

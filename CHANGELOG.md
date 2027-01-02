@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### SHB iteration output
+
+- All SHB methods now save the last completed update. Use `--iter 50`
+  for 50 updates on CPU, CUDA or OpenCL, including automatic fallback.
+  Remove the former CUDA output flag from existing command lines.
+
 ### Adaptive CUDA real/complex work storage
 
 - Share one real work volume with the complex FFT spectrum when useful.
@@ -35,7 +41,7 @@
 
 - Download only the original image or tile extent after SHB iterations.
   Full diagnostic dumps and `DW_DISABLE_CUDA_CROP=1` retain the padded
-  transfer and CPU crop. Both output iteration conventions are preserved.
+  transfer and CPU crop. Both routes use the current estimate.
 
 ### CUDA SHB initialization
 
@@ -79,7 +85,7 @@ These changes predate the rename and are relative to
 [upstream Deconwolf 76c7bbe](https://github.com/elgw/deconwolf/commit/76c7bbe1d0713a9ed330740dd2052afd3b84741d).
 
 - Added CUDA/cuFFT SHB and automatic CUDA, OpenCL or CPU selection via
-  `--gpu`. Added `--cuda-latest` to save update N rather than N-1.
+  `--gpu`.
 - Added VRAM-aware tiling, shared cuFFT scratch space and reuse of plans,
   PSF spectra, boundary weights and device allocations across compatible tiles.
 - Added optional joint FFT and tile tuning with persistent GPU-specific

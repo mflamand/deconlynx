@@ -552,13 +552,7 @@ float * deconvolve_shb_cl2(float * restrict im,
     fimcl_free(im_gpu);
     im_gpu = NULL;
 
-    // Under --gpu --cuda-latest, fallback must also return update N, not N-1.
-    if(!s->auto_gpu || !s->cuda_latest)
-    {
-        fimcl_t * t = x_gpu;
-        x_gpu = xp_gpu;
-        xp_gpu = t;
-    }
+    // Keep current for readback; only momentum history can be released.
     fimcl_free(xp_gpu);
     xp_gpu = NULL;
 

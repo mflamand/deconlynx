@@ -284,9 +284,9 @@ float * deconvolve_shb_cl(float * restrict im,
     OpenClJob job={.s=s,.ftif=ftif,.clu=clu,.m=M,.n=N,.p=P,.a=wM,.b=wN,.c=wP,
                    .psf=clfftPSF,.im=im,.weights=W,.x=x,.xp=xp};
     cl_iterate(&job,hybrid_step);
-    // Explicit hybrid SHB historically returns the previous estimate.
-    x=job.xp;
-    xp=job.x;
+    // The shared loop leaves the last completed update in x.
+    x=job.x;
+    xp=job.xp;
 
     if(xp != NULL)
     {

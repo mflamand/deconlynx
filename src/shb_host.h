@@ -12,7 +12,7 @@ typedef struct {
     size_t budget;
     dw_gpu_plans **plans;
     FILE *log;
-    int profiling,latest,resident,full;
+    int profiling,resident,full;
 } ShbCudaConfig;
 #endif
 
@@ -52,7 +52,7 @@ void dw_shb_dump(ShbCpuKernel *,dw_shb_volumes *,float *,int);
 void dw_shb_benchmark(ShbCpuKernel *,float *,int,float);
 void dw_shb_dot(ShbCpuKernel *);
 float *dw_shb_execute(DeconvolutionSession *,ShbCpuKernel *,struct _dw_opts *,
-    int64_t,int64_t,int64_t,float **,float **,int,int,int);
+    int64_t,int64_t,int64_t,float **,float **,int,int);
 float dw_shb_cpu_update(ShbCpuKernel *,const ShbParameters *,const float *,
                         float *,double,float **);
 void dw_shb_project(float *,size_t,float);
