@@ -10,6 +10,9 @@ ImageSource *dw_source_open(dw_opts *,int64_t *,int64_t *,int64_t *);
 float *dw_source_read(ImageSource *,int64_t *);
 ttags *dw_source_tags(ImageSource *,ftif_t *);
 void dw_source_close(ImageSource *);
+int fits_global_psf(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int);
+void dw_schedule_tiles(dw_opts *,tiling *,ftif_t *,const char *,const char *,
+                       float *,int64_t,int64_t,int64_t);
 float *psf_autocrop(float *,int64_t *,int64_t *,int64_t *,int64_t,int64_t,int64_t,dw_opts *);
 float *prepare_psf(dw_opts *,int64_t,int64_t,int64_t,int64_t *,int64_t *,int64_t *);
 float *dw_tile_psf(dw_opts *,const float *,int64_t,int64_t,int64_t,int64_t *,int64_t *,int64_t *);

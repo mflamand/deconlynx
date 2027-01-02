@@ -1,5 +1,7 @@
 #include "host_volume.hpp"
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -9,10 +11,14 @@
 extern "C" {
 #include "dw.h"
 #include "fim.h"
+#include "tiling.h"
 #include "dw_version.h"
 }
 #undef restrict
 #include "pipeline_internal.h"
+#ifdef DW_CUDA
+#include "shb_cuda.h"
+#endif
 
 using deconlynx::HostVolume;
 using deconlynx::VolumeShape;
@@ -176,4 +182,96 @@ float *dw_tile_psf(dw_opts *s,const float *data,int64_t m,int64_t n,int64_t p,
     PsfModel model(s);
     model.copy(data,*x,*y,*z);
     return model.prepare(m,n,p,x,y,z,true);
+}
+
+// The backend borrows the extracted tile only for one call. Preserve the
+// layout's serial order: blending depends on it, and a CUDA result may live
+// in the same workspace the next step will overwrite.
+class TileScheduler {
+    dw_opts *s;
+    tiling *T;
+    ftif_t *ftif;
+    const char *raw_source,*raw_target;
+    struct timespec stamp{};
+    void collect(int tt,float *dw_im_tile,int64_t tileM,int64_t tileN,int64_t tileP) {
+#ifdef DW_CUDA
+        if(s->cuda_assembly){
+            // Consume the padded iterate in place before the next tile
+            // changes plans. Offset correction and clipping happen on CUDA.
+            profile_host(s,&stamp,NULL);
+            gpu_assembly_add(s->cuda_assembly,s->cuda_plans,T->tiles[tt]->pos,
+                             T->tiles[tt]->xpos,s->offset,s->cuda_profile);
+            profile_host(s,&stamp,"assemble");
+            return;
+        }
+#endif
+        if(s->offset > 0)
+        {
+            fim_add_scalar(dw_im_tile, tileM*tileN*tileP, -s->offset);
+            fim_project_positive(dw_im_tile, tileM*tileN*tileP);
+        }
+        if(s->verbosity > 1)
+        {
+            printf("Saving tile to disk\n");
+        }
+        profile_host(s,&stamp,NULL);
+        tiling_put_tile_raw(T, tt, raw_target, dw_im_tile);
+        profile_host(s,&stamp,"assemble");
+        fim_free(dw_im_tile);
+    }
+public:
+    TileScheduler(dw_opts *opts,tiling *layout,ftif_t *tif,const char *src,const char *dst)
+        :s(opts),T(layout),ftif(tif),raw_source(src),raw_target(dst) {}
+    void run(float *psf,int64_t pM,int64_t pN,int64_t pP) {
+        const int count=s->onetile==1?1:T->nTiles;
+        if(s->onetile==1) {
+            fprintf(s->log,"DEBUG: only the first tile to be deconvolved\n");
+            printf("DEBUG: only the first tile to be deconvolved\n");
+        }
+        for(int tt=0;tt<count;tt++) {
+            if(s->verbosity>0) {
+                printf("-> Processing tile %d / %d\n",tt+1,T->nTiles);
+                fprintf(s->log,"-> Processing tile %d / %d\n",tt+1,T->nTiles);
+            }
+            const auto *dims=T->tiles[tt]->xsize;
+            const auto [m,n,p]=VolumeShape::from(dims[0],dims[1],dims[2]);
+            HostVolume<float> input;
+            profile_host(s,&stamp,nullptr);
+            float *pixels=tiling_get_tile_raw(T,tt,raw_source);
+            if(!input.take_fim(pixels,{m,n,p})) {
+                fim_free(pixels);
+                fprintf(stderr,"Invalid input tile %d\n",tt+1);
+                std::exit(EXIT_FAILURE);
+            }
+            profile_host(s,&stamp,"extract");
+            if(s->verbosity>10) {
+                char path[64];
+                std::snprintf(path,sizeof path,"tile%03d.tif",tt);
+                fim_tiff_write(ftif,path,input.data(),nullptr,m,n,p);
+            }
+            int64_t x=pM,y=pN,z=pP;
+            float *kernel=nullptr;
+#ifdef DW_CUDA
+            // Borrow a global CUDA kernel only when the padded grid can
+            // represent it. Otherwise the backend consumes a private copy.
+            if(s->method==DW_METHOD_SHBCUDA && s->nIter!=0 &&
+               fits_global_psf(m,n,p,x,y,z,s->borderQuality)) {
+                kernel=psf;
+                s->cuda_tile_psf=psf;
+            }
+#endif
+            if(!kernel) kernel=dw_tile_psf(s,psf,m,n,p,&x,&y,&z);
+            if(s->offset>0) fim_add_scalar(input.data(),input.size(),s->offset);
+            float *result=s->fun(input.data(),m,n,p,kernel,x,y,z,s);
+            s->cuda_tile_psf=nullptr;
+            input.reset();
+            collect(tt,result,m,n,p);
+        }
+    }
+};
+
+void dw_schedule_tiles(dw_opts *s,tiling *layout,ftif_t *tif,const char *src,
+                       const char *dst,float *psf,int64_t x,int64_t y,int64_t z)
+{
+    TileScheduler(s,layout,tif,src,dst).run(psf,x,y,z);
 }

@@ -2162,7 +2162,7 @@ static float cuda_image_stats(const char *path, size_t remaining, float offset, 
 
 // Keep the global optical support unless a circular or BQ1 grid cannot
 // represent it. Only those exceptional shapes need a tile-specific crop.
-static int fits_global_psf(i64 m,i64 n,i64 p,i64 u,i64 v,i64 w,int bq)
+int fits_global_psf(i64 m,i64 n,i64 p,i64 u,i64 v,i64 w,int bq)
 {
     if(!bq) return u<=m && v<=n && w<=p;
     return bq==2 || (u<=2*m-1 && v<=2*n-1 && w<=2*p-1);
@@ -2350,95 +2350,7 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
         printf("\n"); fflush(stdout);
     }
 
-    int nTiles = T->nTiles;
-    if(s->onetile == 1)
-    {
-        nTiles = 1;
-        fprintf(s->log, "DEBUG: only the first tile to be deconvolved\n");
-        fprintf(stdout, "DEBUG: only the first tile to be deconvolved\n");
-    }
-
-    for(int tt = 0; tt < nTiles; tt++)
-    {
-        float *tpsf=NULL;
-        int64_t tpM = pM, tpN = pN, tpP = pP;
-
-        if(s->verbosity > 0)
-        {
-            printf("-> Processing tile %d / %d\n", tt+1, T->nTiles);
-            fprintf(s->log, "-> Processing tile %d / %d\n", tt+1, T->nTiles);
-        }
-
-        //    tictoc
-        //   tic
-        //float * im_tile = tiling_get_tile_tiff(T, tt, s->imFile);
-        profile_host(s,&stamp,NULL);
-        float * im_tile = tiling_get_tile_raw(T, tt, raw_source);
-        profile_host(s,&stamp,"extract");
-        //    toc(tiling_get_tile_tiff)
-
-        int64_t tileM = T->tiles[tt]->xsize[0];
-        int64_t tileN = T->tiles[tt]->xsize[1];
-        int64_t tileP = T->tiles[tt]->xsize[2];
-
-        if(s->verbosity > 10)
-        {
-            char * tfname = calloc(128, 1);
-            assert(tfname != NULL);
-            sprintf(tfname, "tile%03d.tif", tt);
-            printf("writing to %s\n", tfname);
-            fim_tiff_write(ftif, tfname, im_tile, NULL, tileM, tileN, tileP);
-            free(tfname);
-        }
-
-#ifdef DW_CUDA
-        // The CUDA SHB path reads but never modifies this shared kernel.
-        if(s->method==DW_METHOD_SHBCUDA && s->nIter!=0 &&
-           fits_global_psf(tileM,tileN,tileP,pM,pN,pP,s->borderQuality)){
-            tpsf=psf;
-            s->cuda_tile_psf=tpsf;
-        } else
-#endif
-        {
-            tpsf=dw_tile_psf(s,psf,tileM,tileN,tileP,&tpM,&tpN,&tpP);
-        }
-
-        if(s->offset > 0)
-        {
-            fim_add_scalar(im_tile, tileM*tileN*tileP, s->offset);
-        }
-
-        float * dw_im_tile = s->fun(im_tile, tileM, tileN, tileP, // input image and size
-                                    tpsf, tpM, tpN, tpP, // psf and size
-                                    s);
-        fim_free(im_tile);
-#ifdef DW_CUDA
-        s->cuda_tile_psf=NULL;
-        if(s->cuda_assembly){
-            // Consume the padded iterate in place before the next tile
-            // changes plans. Offset correction and clipping happen on CUDA.
-            profile_host(s,&stamp,NULL);
-            gpu_assembly_add(s->cuda_assembly,s->cuda_plans,T->tiles[tt]->pos,
-                             T->tiles[tt]->xpos,s->offset,s->cuda_profile);
-            profile_host(s,&stamp,"assemble");
-            continue;
-        }
-#endif
-        if(s->offset > 0)
-        {
-            fim_add_scalar(dw_im_tile, tileM*tileN*tileP, -s->offset);
-            fim_project_positive(dw_im_tile, tileM*tileN*tileP);
-        }
-        if(s->verbosity > 1)
-        {
-            printf("Saving tile to disk\n");
-        }
-        profile_host(s,&stamp,NULL);
-        tiling_put_tile_raw(T, tt, raw_target, dw_im_tile);
-        profile_host(s,&stamp,"assemble");
-        fim_free(dw_im_tile);
-        // free(tpsf);
-    }
+    dw_schedule_tiles(s,T,ftif,raw_source,raw_target,psf,pM,pN,pP);
 #ifdef DW_CUDA
     s->cuda_global_init=0;
     s->cuda_flat_value=0;
