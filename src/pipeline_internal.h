@@ -10,6 +10,10 @@ ImageSource *dw_source_open(dw_opts *,int64_t *,int64_t *,int64_t *);
 float *dw_source_read(ImageSource *,int64_t *);
 ttags *dw_source_tags(ImageSource *,ftif_t *);
 void dw_source_close(ImageSource *);
+void fsetzeros(const char *,size_t);
+#ifdef DW_CUDA
+struct dw_assembly *try_assembly(dw_opts *,tiling *,const float *,int64_t,int64_t,int64_t);
+#endif
 int fits_global_psf(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int);
 void dw_schedule_tiles(dw_opts *,tiling *,ftif_t *,const char *,const char *,
                        float *,int64_t,int64_t,int64_t);

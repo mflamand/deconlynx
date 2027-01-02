@@ -2170,7 +2170,7 @@ int fits_global_psf(i64 m,i64 n,i64 p,i64 u,i64 v,i64 w,int bq)
 
 // Preserve the selected FFTs: budget the accumulator only from space left
 // after the largest actual tile, including cuFFT scratch and driver reserve.
-static dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i64 pN,i64 pP)
+dw_assembly *try_assembly(dw_opts *s,tiling *T,const float *psf,i64 pM,i64 pN,i64 pP)
 {
     if(s->nIter==0 || s->fulldump || s->onetile || getenv("DW_DISABLE_CUDA_CROP") ||
        getenv("DW_DISABLE_CUDA_ASSEMBLY")) return NULL;
@@ -2278,24 +2278,8 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
         exit(EXIT_FAILURE);
     }
 
-    // printf("DEBUG\n\nraw_source = %s, raw_target = %s\n\n", raw_source, raw_target);
-
-    if(s->verbosity > 1)
-    {
-        printf("Initializing %s to 0\n", raw_target); fflush(stdout);
-    }
     struct timespec stamp;
     profile_host(s,&stamp,NULL);
-#ifdef DW_CUDA
-    if(s->method==DW_METHOD_SHBCUDA){
-        s->cuda_assembly=try_assembly(s,T,psf,pM,pN,pP);
-        s->cuda_tile_count=T->nTiles;
-        fprintf(s->log,"CUDA tile assembly: %s\n",s->cuda_assembly?"resident":"disk");
-    }
-#endif
-    if(!s->cuda_assembly)
-        fsetzeros(raw_target, (size_t) M* (size_t) N* (size_t) P*sizeof(float));
-    profile_host(s,&stamp,"target_init");
 
     if(s->verbosity > 0)
     {
@@ -2358,14 +2342,7 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
         s->bg_auto=1;
         s->bg=saved_bg;
     }
-    if(s->cuda_assembly){
-        profile_host(s,&stamp,NULL);
-        gpu_assembly_finish(s->cuda_assembly,raw_target);
-        s->cuda_assembly=NULL;
-        profile_host(s,&stamp,"assembly_flush");
-    }
 #endif
-    s->cuda_tile_count=0;
     tiling_free(T);
     profile_host(s,&stamp,NULL);
     free(T);

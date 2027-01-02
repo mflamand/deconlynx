@@ -184,44 +184,87 @@ float *dw_tile_psf(dw_opts *s,const float *data,int64_t m,int64_t n,int64_t p,
     return model.prepare(m,n,p,x,y,z,true);
 }
 
-// The backend borrows the extracted tile only for one call. Preserve the
-// layout's serial order: blending depends on it, and a CUDA result may live
-// in the same workspace the next step will overwrite.
-class TileScheduler {
+// Both paths present the same contract: consume a completed tile before
+// another job uses the workspace, then publish the finished raw volume.
+class TileAssembler {
     dw_opts *s;
-    tiling *T;
-    ftif_t *ftif;
-    const char *raw_source,*raw_target;
+    tiling *layout;
+    const char *target;
     struct timespec stamp{};
-    void collect(int tt,float *dw_im_tile,int64_t tileM,int64_t tileN,int64_t tileP) {
+public:
+    TileAssembler(dw_opts *opts,tiling *t,const char *path,const float *psf,
+                  int64_t x,int64_t y,int64_t z):s(opts),layout(t),target(path) {
+        profile_host(s,&stamp,nullptr);
 #ifdef DW_CUDA
-        if(s->cuda_assembly){
-            // Consume the padded iterate in place before the next tile
-            // changes plans. Offset correction and clipping happen on CUDA.
-            profile_host(s,&stamp,NULL);
-            gpu_assembly_add(s->cuda_assembly,s->cuda_plans,T->tiles[tt]->pos,
-                             T->tiles[tt]->xpos,s->offset,s->cuda_profile);
+        if(s->method==DW_METHOD_SHBCUDA) {
+            s->cuda_assembly=try_assembly(s,t,psf,x,y,z);
+            s->cuda_tile_count=t->nTiles;
+            fprintf(s->log,"CUDA tile assembly: %s\n",s->cuda_assembly?"resident":"disk");
+        }
+#else
+        (void)psf; (void)x; (void)y; (void)z;
+#endif
+        if(!s->cuda_assembly) {
+            if(s->verbosity>1) printf("Initializing %s to 0\n",target);
+            fsetzeros(target,VolumeShape::from(t->M,t->N,t->P).bytes<float>());
+        }
+        profile_host(s,&stamp,"target_init");
+    }
+    TileAssembler(const TileAssembler &)=delete;
+    ~TileAssembler() {
+#ifdef DW_CUDA
+        // An unfinished accumulator must not be flushed as a complete image.
+        if(s->cuda_assembly) gpu_assembly_discard(&s->cuda_assembly);
+#endif
+        s->cuda_tile_count=0;
+    }
+    void add(int index,float *pixels,VolumeShape shape) {
+#ifdef DW_CUDA
+        if(s->cuda_assembly) {
+            const auto *t=layout->tiles[index];
+            profile_host(s,&stamp,nullptr);
+            gpu_assembly_add(s->cuda_assembly,s->cuda_plans,t->pos,t->xpos,s->offset,s->cuda_profile);
             profile_host(s,&stamp,"assemble");
             return;
         }
 #endif
-        if(s->offset > 0)
-        {
-            fim_add_scalar(dw_im_tile, tileM*tileN*tileP, -s->offset);
-            fim_project_positive(dw_im_tile, tileM*tileN*tileP);
+        HostVolume<float> tile;
+        if(!tile.take_fim(pixels,shape)) {
+            fim_free(pixels);
+            fprintf(stderr,"Missing reconstructed tile %d\n",index+1);
+            std::exit(EXIT_FAILURE);
         }
-        if(s->verbosity > 1)
-        {
-            printf("Saving tile to disk\n");
+        if(s->offset>0) {
+            fim_add_scalar(tile.data(),tile.size(),-s->offset);
+            fim_project_positive(tile.data(),tile.size());
         }
-        profile_host(s,&stamp,NULL);
-        tiling_put_tile_raw(T, tt, raw_target, dw_im_tile);
+        if(s->verbosity>1) printf("Saving tile to disk\n");
+        profile_host(s,&stamp,nullptr);
+        tiling_put_tile_raw(layout,index,target,tile.data());
         profile_host(s,&stamp,"assemble");
-        fim_free(dw_im_tile);
     }
+    void finish() {
+#ifdef DW_CUDA
+        if(s->cuda_assembly) {
+            profile_host(s,&stamp,nullptr);
+            gpu_assembly_finish(std::exchange(s->cuda_assembly,nullptr),target);
+            profile_host(s,&stamp,"assembly_flush");
+        }
+#endif
+    }
+};
+
+// Preserve serial order for deterministic blending and workspace reuse.
+class TileScheduler {
+    dw_opts *s;
+    tiling *T;
+    ftif_t *ftif;
+    const char *raw_source;
+    TileAssembler &assembler;
+    struct timespec stamp{};
 public:
-    TileScheduler(dw_opts *opts,tiling *layout,ftif_t *tif,const char *src,const char *dst)
-        :s(opts),T(layout),ftif(tif),raw_source(src),raw_target(dst) {}
+    TileScheduler(dw_opts *opts,tiling *layout,ftif_t *tif,const char *src,TileAssembler &sink)
+        :s(opts),T(layout),ftif(tif),raw_source(src),assembler(sink) {}
     void run(float *psf,int64_t pM,int64_t pN,int64_t pP) {
         const int count=s->onetile==1?1:T->nTiles;
         if(s->onetile==1) {
@@ -265,7 +308,7 @@ public:
             float *result=s->fun(input.data(),m,n,p,kernel,x,y,z,s);
             s->cuda_tile_psf=nullptr;
             input.reset();
-            collect(tt,result,m,n,p);
+            assembler.add(tt,result,{m,n,p});
         }
     }
 };
@@ -273,5 +316,7 @@ public:
 void dw_schedule_tiles(dw_opts *s,tiling *layout,ftif_t *tif,const char *src,
                        const char *dst,float *psf,int64_t x,int64_t y,int64_t z)
 {
-    TileScheduler(s,layout,tif,src,dst).run(psf,x,y,z);
+    TileAssembler assembler(s,layout,dst,psf,x,y,z);
+    TileScheduler(s,layout,tif,src,assembler).run(psf,x,y,z);
+    assembler.finish();
 }
