@@ -1,4 +1,5 @@
 #include "method_shb_cl2.h"
+#include "opencl_iteration.h"
 #include "dw_util.h"
 
 /* Still work to do before this can be enabled */
@@ -162,6 +163,22 @@ float iter_shb_cl2(fimcl_t ** _xp_gpu, // Output, f_(t+1)
 }
 
 
+
+static float resident_step(void *opaque,double alpha)
+{
+    OpenClJob *j=opaque;
+    fimcl_t *p=fimcl_new(j->clu,fimcl_real,NULL,j->a,j->b,j->c);
+    fimcl_shb_update(p,j->current,j->previous,alpha);
+    fimcl_positivity(p,j->s->bg);
+    putdot(j->s);
+    // The device update consumes the previous and extrapolated buffers.
+    float error=iter_shb_cl2(&j->previous,j->image_gpu,j->psf,p,j->weights_gpu,j->s);
+    fimcl_t *next=j->previous;
+    j->previous=j->current;
+    j->current=next;
+    putdot(j->s);
+    return error;
+}
 
 float * deconvolve_shb_cl2(float * restrict im,
                            const int64_t M, const int64_t N, const int64_t P,
@@ -348,7 +365,7 @@ float * deconvolve_shb_cl2(float * restrict im,
             float * _gi = fimcl_download(Fgi);
             fimcl_free(Fgi);
             fim_tiff_write_float(ftif, "copy_ipFFT_ipIFFT.tif", _gi, NULL, M, N, P);
-            free(_gi);
+            fim_free(_gi);
         }
 
 
@@ -463,7 +480,6 @@ float * deconvolve_shb_cl2(float * restrict im,
 
     fimcl_t * x_gpu = NULL;
     fimcl_t * xp_gpu = NULL;
-    fimcl_t * p_gpu = NULL;
 
     if(s->start_condition == DW_START_FLAT)
     {
@@ -515,56 +531,12 @@ float * deconvolve_shb_cl2(float * restrict im,
         printf("Iterating "); fflush(stdout);
     }
 
-    dw_iterator_t * it = dw_iterator_new(s);
-    while(dw_iterator_next(it) >= 0)
-    {
-        here();
-
-        /* Eq. 10 in SHB paper */
-        double alpha = ((float) it->iter-1.0)/((float) it->iter+2.0);
-        //alpha /= 1.5;
-        alpha < 0 ? alpha = 0: 0;
-
-        here();
-        /* To be interpreted as p^k in Eq. 7 of SHB
-         *  p[kk] = x[kk] + alpha*(x[kk]-xp[kk]); */
-
-        p_gpu = fimcl_new(clu, fimcl_real, NULL, wM, wN, wP);
-        // p_gpu is freeed inside of iter_shb_cl2
-
-        fimcl_shb_update(p_gpu, x_gpu, xp_gpu, alpha);
-        fimcl_positivity(p_gpu, s->bg);
-
-        putdot(s);
-        here();
-        double err =
-            iter_shb_cl2(
-                &xp_gpu, // xp is updated to the next guess
-                im_gpu,
-                fft_PSF_gpu, // FFT of PSF
-                p_gpu, // Current guess, will be released
-                W_gpu, // Weights (to handle boundaries)
-                s);
-        p_gpu = NULL;
-
-        here();
-
-        dw_iterator_set_error(it, err);
-        {
-            /* Swap so that the current is named x */
-            fimcl_t * t = x_gpu;
-            x_gpu = xp_gpu;
-            xp_gpu = t;
-        }
-
-        putdot(s);
-        dw_iterator_show(it, s);
-        // benchmark_write(s, it->iter, it->error, x, M, N, P, wM, wN, wP);
-        here();
-    } /* End of main loop */
-
-    dw_iterator_free(it);
-    here();
+    OpenClJob job={.s=s,.ftif=ftif,.clu=clu,.m=M,.n=N,.p=P,.a=wM,.b=wN,.c=wP,
+                   .psf=fft_PSF_gpu,.image_gpu=im_gpu,.weights_gpu=W_gpu,
+                   .current=x_gpu,.previous=xp_gpu};
+    cl_iterate(&job,resident_step);
+    x_gpu=job.current;
+    xp_gpu=job.previous;
     fimcl_free(fft_PSF_gpu);
     fft_PSF_gpu = NULL;
     fimcl_free(im_gpu);

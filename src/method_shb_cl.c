@@ -1,4 +1,5 @@
 #include "method_shb_cl.h"
+#include "opencl_iteration.h"
 
 #define use_inplace_clfft 0
 
@@ -43,6 +44,30 @@ fimcl_t  * initial_guess_cl(clu_env_t * clu,
     return gfOne;
 }
 
+
+static float hybrid_step(void *opaque,double alpha)
+{
+    OpenClJob *j=opaque;
+    dw_opts *s=j->s;
+    const size_t count=dw_host_count(j->a,j->b,j->c);
+    float *x=j->x,*p=j->xp;
+#pragma omp parallel for shared(x,p)
+    for(size_t i=0;i<count;i++) {
+        p[i]=x[i]+alpha*(x[i]-p[i]);
+        if(p[i]<s->bg) p[i]=s->bg;
+    }
+    if(s->psigma>0) fim_gsmooth(x,j->a,j->b,j->c,s->psigma);
+    putdot(s);
+    float *next=NULL;
+    float error=iter_shb_cl(j->clu,&next,j->im,j->psf,p,j->weights,
+                            j->a,j->b,j->c,j->m,j->n,j->p,s);
+    fim_free(p);
+    j->xp=x;
+    j->x=next;
+    if(s->positivity) dw_shb_project(next,count,s->bg);
+    putdot(s);
+    return error;
+}
 
 float * deconvolve_shb_cl(float * restrict im,
                           const int64_t M, const int64_t N, const int64_t P,
@@ -256,99 +281,12 @@ float * deconvolve_shb_cl(float * restrict im,
 
     float * xp = fim_copy(x, wMNP);
 
-    dw_iterator_t * it = dw_iterator_new(s);
-    while(dw_iterator_next(it) >= 0)
-    {
-
-        if(s->iterdump > 0){
-            if(it->iter % s->iterdump == 0)
-            {
-                float * temp = fim_subregion(x, wM, wN, wP, M, N, P);
-                char * outname = gen_iterdump_name(s, it->iter);
-                //printf(" Writing current guess to %s\n", outname);
-                if(s->outFormat == 32)
-                {
-                    fim_tiff_write_float(ftif, outname, temp, NULL, M, N, P);
-                } else {
-                    fim_tiff_write(ftif, outname, temp, NULL, M, N, P);
-                }
-                free(outname);
-                fim_free(temp);
-            }
-        }
-
-        //float * p = fim_copy(x, wMNP);
-        float * p = xp; /* We don't need xp more */
-
-        /* Eq. 10 in SHB paper */
-        double alpha = ((float) it->iter-1.0)/((float) it->iter+2.0);
-        //alpha /= 1.5;
-        alpha < 0 ? alpha = 0: 0;
-
-#pragma omp parallel for shared(p, x, xp)
-        /* To be interpreted as p^k in Eq. 7 of SHB */
-        for(size_t kk = 0; kk<wMNP; kk++)
-        {
-            p[kk] = x[kk] + alpha*(x[kk]-xp[kk]);
-            p[kk] < s->bg ? p[kk] = s->bg : 0;
-        }
-
-        if(s->psigma > 0)
-        {
-            printf("gsmoothing()\n");
-            fim_gsmooth(x, wM, wN, wP, s->psigma);
-        }
-
-        putdot(s);
-
-        double err = iter_shb_cl(
-            clu,
-            &xp, // xp is updated to the next guess
-            im,
-            clfftPSF, // FFT of PSF
-            p, // Current guess
-            //p,
-            W, // Weights (to handle boundaries)
-            wM, wN, wP, // Expanded size
-            M, N, P, // Original size
-            s);
-
-        fim_free(p); // i.e. p
-
-        dw_iterator_set_error(it, err);
-        if(1){
-            /* Swap so that the current is named x */
-            float * t = x;
-            x = xp;
-            xp = t;
-        }
-
-        /* Enforce a priori information about the lowest possible value */
-        if(s->positivity)
-        {
-#pragma omp parallel for shared(x)
-            for(size_t kk = 0; kk<wMNP; kk++)
-            {
-                if(x[kk] < s->bg)
-                {
-                    x[kk] = s->bg;
-                }
-            }
-        }
-
-        putdot(s);
-        dw_iterator_show(it, s);
-        benchmark_write(s, it->iter, it->error, x, M, N, P, wM, wN, wP);
-
-    } /* End of main loop */
-    dw_iterator_free(it);
-
-    {
-        /* Swap back so that x is the final iteration */
-        float * t = x;
-        x = xp;
-        xp = t;
-    }
+    OpenClJob job={.s=s,.ftif=ftif,.clu=clu,.m=M,.n=N,.p=P,.a=wM,.b=wN,.c=wP,
+                   .psf=clfftPSF,.im=im,.weights=W,.x=x,.xp=xp};
+    cl_iterate(&job,hybrid_step);
+    // Explicit hybrid SHB historically returns the previous estimate.
+    x=job.xp;
+    xp=job.x;
 
     if(xp != NULL)
     {

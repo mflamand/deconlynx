@@ -97,6 +97,19 @@ struct DeconvolutionSession {
     DeconvolutionSession()=default;
     DeconvolutionSession(const DeconvolutionSession &)=delete;
     DeconvolutionSession &operator=(const DeconvolutionSession &)=delete;
+    // All engines share the same ordering. The kernel rotates its own
+    // estimates; observers never need to know which allocation is current.
+    template<class Step,class Observe>
+    void iterate(_dw_opts *options,int interval,bool benchmark,Step step,Observe observe) {
+        int index,dump;
+        while((index=state.monitor.next(interval,dump))>=0) {
+            if(dump) observe(index,0.0f,true);
+            float error=step(state.momentum());
+            ++state.completed;
+            state.monitor.report(options,error);
+            if(benchmark) observe(index,error,false);
+        }
+    }
     float *execute(ShbCpuKernel *,_dw_opts *,int64_t,int64_t,int64_t,
                    float **,float **,int,bool,bool);
 };
@@ -186,6 +199,17 @@ void dw_shb_configure(DeconvolutionSession *session,const ShbParameters *p)
     state->monitor.iterator={1,1,-1,p->limit,p->relative,p->absolute,p->stop};
 }
 
+void dw_shb_cl_execute(OpenClShbEngine *engine,_dw_opts *options,const ShbParameters *p)
+{
+    DeconvolutionSession session;
+    dw_shb_configure(&session,p);
+    session.iterate(options,engine->interval,engine->benchmark,
+        [&](double alpha){ return engine->step(engine->job,alpha); },
+        [&](int index,float error,bool dump){
+            engine->observe(engine->job,index,error,dump);
+        });
+}
+
 struct CpuShbEngine {
     dw_shb_volumes &v;
     ShbCpuKernel *kernel;
@@ -208,35 +232,20 @@ float *DeconvolutionSession::execute(ShbCpuKernel *kernel,_dw_opts *options,
     bool benchmark,bool latest)
 {
     CpuShbEngine cpu{volumes,kernel,a,b,c};
-    auto snapshot=[&] {
+    iterate(options,interval,benchmark,[&](double alpha) {
+#ifdef DW_CUDA
+        if(cuda.gpu) return static_cast<float>(cuda.step(alpha));
+#endif
+        float error=cpu.step(x,xp,alpha);
+        dw_shb_dot(kernel);
+        return error;
+    },[&](int index,float error,bool dump) {
 #ifdef DW_CUDA
         if(cuda.gpu) gpu_read(cuda.gpu,*x,0);
 #endif
-    };
-    int index,dump;
-    while((index=state.monitor.next(interval,dump))>=0) {
-        // Dumps precede the update. TSV and convergence use its result.
-        if(dump) {
-            snapshot();
-            dw_shb_dump(kernel,&volumes,*x,index);
-        }
-        const double alpha=state.momentum();
-        float error;
-#ifdef DW_CUDA
-        if(cuda.gpu) error=static_cast<float>(cuda.step(alpha));
-        else
-#endif
-        {
-            error=cpu.step(x,xp,alpha);
-            dw_shb_dot(kernel);
-        }
-        ++state.completed;
-        state.monitor.report(options,error);
-        if(benchmark) {
-            snapshot();
-            dw_shb_benchmark(kernel,*x,index,error);
-        }
-    }
+        if(dump) dw_shb_dump(kernel,&volumes,*x,index);
+        else dw_shb_benchmark(kernel,*x,index,error);
+    });
 #ifdef DW_CUDA
     if(cuda.gpu) return cuda.finish(volumes,*x);
 #endif

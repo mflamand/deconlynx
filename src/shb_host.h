@@ -38,6 +38,15 @@ float *dw_host_take(dw_host_volume *,float *,int64_t,int64_t,int64_t);
 float *dw_host_release(dw_host_volume *);
 void dw_host_reset(dw_host_volume *);
 void dw_shb_configure(DeconvolutionSession *,const ShbParameters *);
+/* OpenCL kernels stay in C. Only the update and optional observation cross
+ * this boundary, keeping CPU-only builds free of OpenCL dependencies. */
+typedef struct {
+    void *job;
+    float (*step)(void *,double);
+    void (*observe)(void *,int,float,int);
+    int interval,benchmark;
+} OpenClShbEngine;
+void dw_shb_cl_execute(OpenClShbEngine *,struct _dw_opts *,const ShbParameters *);
 typedef struct ShbCpuKernel ShbCpuKernel;
 void dw_shb_dump(ShbCpuKernel *,dw_shb_volumes *,float *,int);
 void dw_shb_benchmark(ShbCpuKernel *,float *,int,float);
