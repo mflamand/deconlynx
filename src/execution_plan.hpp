@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu_memory_plan.hpp"
+#include <vector>
 
 namespace deconlynx {
 
@@ -22,5 +23,114 @@ struct FftCandidate {
         return timed() && (!other.timed() || ms<other.ms);
     }
     constexpr std::size_t slot() const noexcept { return 2*index+shared; }
+};
+// Candidate order is part of the persistent cache format. CUDA owns the
+// probes; this policy accepts callbacks so it can also run without a GPU.
+class FftPlanner {
+    using grid=VolumeShape;
+    using WorkOptions=GpuMemoryPlan::Workspace;
+    grid base;
+    int bq;
+    GpuMemoryPlan::Work mode;
+    grid candidates[8]{};
+
+    // Stop at 12.5% extra length; the joint volume limit below is stricter.
+    static int smooth_length(int base,int largest,int alignment)
+    {
+        if(base<=0) return 0;
+        for(std::int64_t n=base;n<=base+std::int64_t(base)/8 && n<=INT_MAX;n++){
+            if(n%alignment) continue;
+            std::int64_t rest=n;
+            const int primes[]={2,3,5,7,11,13};
+            for(int p:primes)
+                if(p<=largest) while(rest%p==0) rest/=p;
+            if(rest==1) return int(n);
+        }
+        return base;
+    }
+public:
+    FftPlanner(grid shape,int quality,GpuMemoryPlan::Work policy)
+        :base(shape),bq(quality),mode(policy)
+    {
+        auto smooth=[&](int factor,int align){
+            return grid{smooth_length(base.x,factor,align),smooth_length(base.y,factor,align),
+                        bq==1 ? base.z : smooth_length(base.z,7,1)};
+        };
+        // Preserve BQ1 depth: extending partial axial support changes boundaries.
+        // Include 11/13-friendly sizes and XY-only padding for tight budgets.
+        grid xy=smooth(11,4);
+        xy.z=base.z;
+        grid nearby=xy;
+        if(bq==2) nearby.z=smooth_length(base.z,13,1);
+        const grid ordered[]={base,xy,nearby,smooth(11,4),smooth(7,1),smooth(7,4),smooth(5,4),smooth(3,4)};
+        static_assert(sizeof ordered==sizeof candidates);
+        for(std::size_t i=0;i<8;i++) candidates[i]=ordered[i];
+    }
+    bool eligible(grid d) const {
+        return d.fits_int() && d.contains(base) &&
+               d.volume()<=base.volume()+base.volume()/5 && (bq!=1 || d.z==base.z);
+    }
+    grid restore(std::size_t slot) const {
+        if(slot/2>=8 || !WorkOptions::allowed(mode,slot%2)) return {};
+        auto d=candidates[slot/2];
+        return eligible(d)?d:grid{};
+    }
+    struct Result {
+        FftCandidate best,original;
+        std::size_t next_limit=SIZE_MAX;
+    };
+    template<class Estimate,class Measure,class Observe>
+    Result search(std::size_t limit,Estimate estimate,Measure measure,Observe observe) const {
+        Result result;
+        for(std::size_t i=0;i<8;++i){
+            auto d=candidates[i];
+            bool duplicate=false;
+            for(std::size_t j=0;j<i;++j) if(d==candidates[j]) duplicate=true;
+            if(duplicate || !eligible(d)) continue;
+            // Probe scratch once per grid, not once per storage mode.
+            const WorkOptions options{estimate(d),d.bytes<float>()};
+            for(bool compact:{false,true}){
+                if(!WorkOptions::allowed(mode,compact)) continue;
+                FftCandidate trial{d,compact,options.bytes(compact),0,i};
+                if(!trial.fits(limit)){
+                    if(trial.bytes<result.next_limit) result.next_limit=trial.bytes;
+                    observe(trial,false);
+                    continue;
+                }
+                if(!i && !result.original.fits(limit)) result.original=trial;
+                trial.ms=measure(d,compact);
+                observe(trial,true);
+                if(trial.faster_than(result.best)) result.best=trial;
+            }
+        }
+        return result;
+    }
+    std::vector<grid> spectrum_grids() const {
+        std::vector<grid> grids;
+        auto add=[&](grid d){
+            if(!eligible(d)) return;
+            for(auto other:grids) if(d==other) return;
+            grids.push_back(d);
+        };
+        add(base);
+        for(int prime:{11,7,5,3}){
+            int x=smooth_length(base.x,prime,4),y=smooth_length(base.y,prime,4);
+            add({x,y,base.z});
+            if(bq==2){
+                int z=smooth_length(base.z,7,1);
+                add({x,y,smooth_length(base.z,13,1)});
+                add({x,y,z});
+                add({base.x,base.y,z});
+            }
+        }
+        return grids;
+    }
+    // For measured PSFs favor lower memory within the 2% timing window.
+    static FftCandidate spectrum_choice(const std::vector<FftCandidate> &fits) {
+        FftCandidate fastest,best;
+        for(auto &r:fits) if(r.faster_than(fastest)) fastest=r;
+        for(auto &r:fits) if(r.timed() && r.ms<=fastest.ms*1.02 && r.bytes<best.bytes) best=r;
+        return best;
+    }
 };
 } // namespace deconlynx

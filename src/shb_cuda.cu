@@ -73,6 +73,7 @@ using grid=VolumeShape; // The planner's grid is a logical real-space shape.
 using deconlynx::FftLayout;
 using deconlynx::GpuMemoryPlan;
 using deconlynx::FftCandidate;
+using deconlynx::FftPlanner;
 using WeightPlan=GpuMemoryPlan::Weights;
 using Budget=GpuMemoryPlan::Budget;
 static_assert(sizeof(unsigned)==WeightPlan::word && sizeof(float)==WeightPlan::word);
@@ -752,19 +753,6 @@ void gpu_free_choices(dw_fft_choices **cache)
     *cache=nullptr;
 }
 
-// Stop at 12.5% extra length; the joint volume limit below is stricter.
-static int smooth_length(int base,int largest,int alignment)
-{
-    for(int64_t n=base;n<=base+int64_t(base)/8 && n<=INT_MAX;n++){
-        if(n%alignment) continue;
-        int64_t rest=n;
-        const int primes[]={2,3,5,7,11,13};
-        for(int p:primes)
-            if(p<=largest) while(rest%p==0) rest/=p;
-        if(rest==1) return int(n);
-    }
-    return base;
-}
 
 // Trial plans and buffers are temporary. A failed trial is not a reason
 // to abort a job for which the original layout already passed preflight.
@@ -849,31 +837,16 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
     }
     gpu_release_plans(slot);
     const size_t limit=budget().limit;
-    auto smooth=[&](int factor,int align){
-        return grid{smooth_length(base.x,factor,align),smooth_length(base.y,factor,align),
-                    bq==1 ? base.z : smooth_length(base.z,7,1)};
-    };
-    // Preserve BQ1 depth: extending partial axial support changes boundaries.
-    // Include 11/13-friendly sizes and XY-only padding for tight budgets.
-    grid xy=smooth(11,4);
-    xy.z=base.z;
-    grid nearby=xy;
-    if(bq==2) nearby.z=smooth_length(base.z,13,1);
-    grid candidates[]={base,xy,nearby,smooth(11,4),smooth(7,1),smooth(7,4),smooth(5,4),smooth(3,4)};
-    FftCandidate best,original;
+    const FftPlanner planner(base,bq,mode);
     fft_disk disk(**cache,device,bq,input,base,mode,packed);
-    auto allowed=[&](bool compact){
-        return WorkOptions::allowed(mode,compact);
-    };
-    size_t winner=0,next_limit=SIZE_MAX;
+    size_t winner=0;
     double saved_ms=0;
-    if(disk.read(winner,saved_ms,limit) && winner/2<sizeof(candidates)/sizeof(*candidates)
-       && allowed(winner%2)){
+    if(disk.read(winner,saved_ms,limit)){
         // Use a locally generated grid, never dimensions or byte counts from
         // disk. Query the current library for workspace before trusting a hit.
-        grid d=candidates[winner/2];
+        grid d=planner.restore(winner);
         bool compact=winner%2;
-        if(d.volume()<=base.volume()*120/100){
+        if(d.fits_int()){
             size_t need=compact_required(m,n,p,d.x,d.y,d.z,1,limit,packed);
             need=WorkOptions{need,d.bytes<float>()}.bytes(compact);
             if(need!=SIZE_MAX && need<=limit){
@@ -885,39 +858,24 @@ static size_t choose_storage(dw_fft_choices **cache,dw_gpu_plans **slot,
             fprintf(log,"CUDA FFT disk cache: over budget, retuning\n");
         }
     }
-    for(size_t i=0;i<sizeof(candidates)/sizeof(*candidates);i++){
-        grid d=candidates[i];
-        bool duplicate=false;
-        for(size_t j=0;j<i;j++) if(d==candidates[j]) duplicate=true;
-        if(duplicate || d.volume()>base.volume()*120/100) continue;
-        // Both modes use identical plans and scratch. Count only the extra
-        // packed real volume for separate storage, including on cache hits.
-        size_t minimum=compact_required(m,n,p,d.x,d.y,d.z,1,limit,packed);
-        for(int k=0;k<2;k++){
-            bool compact=k!=0;
-            if(!allowed(compact)) continue;
-            size_t bytes=WorkOptions{minimum,d.bytes<float>()}.bytes(compact);
-            if(bytes==SIZE_MAX || bytes>limit){
-                if(bytes<next_limit) next_limit=bytes;
-                fprintf(log,"CUDA FFT rejected: %dx%dx%d (budget or plan) work=%s\n",
-                        d.x,d.y,d.z,work_name(compact));
-                continue;
-            }
-            FftCandidate trial{d,compact,bytes,0,i};
-            if(i==0 && !original.fits(limit)) original=trial;
-            trial.ms=pair_ms(d,compact);
-            fprintf(log,"CUDA FFT trial: %dx%dx%d %.4f ms/pair work=%s\n",
-                    d.x,d.y,d.z,trial.ms,work_name(compact));
-            if(trial.faster_than(best)) best=trial;
-        }
-    }
+    const auto result=planner.search(limit,[&](grid d){
+        return compact_required(m,n,p,d.x,d.y,d.z,1,limit,packed);
+    },pair_ms,[&](const FftCandidate &trial,bool accepted){
+        const auto d=trial.grid;
+        if(accepted) fprintf(log,"CUDA FFT trial: %dx%dx%d %.4f ms/pair work=%s\n",
+                             d.x,d.y,d.z,trial.ms,work_name(trial.shared));
+        else fprintf(log,"CUDA FFT rejected: %dx%dx%d (budget or plan) work=%s\n",
+                     d.x,d.y,d.z,work_name(trial.shared));
+    });
+    const auto &best=result.best;
+    const auto &original=result.original;
     if(!best.timed()){
         // Never use a failed timing or a stale disk record as a winner.
         if(shared) *shared=int(original.shared) | (packed?packed_bit:0);
         fprintf(log,"CUDA FFT: %s\n",original.bytes==SIZE_MAX?"no grid in budget":"retaining original grid");
         return original.bytes;
     }
-    disk.write(best.slot(),best.ms,next_limit,log);
+    disk.write(best.slot(),best.ms,result.next_limit,log);
     if(timing) *timing=best.ms;
     (*cache)->entries[(*cache)->next++%128]={device,bq,input,base,best.grid,best.bytes,best.ms,mode,best.shared,packed};
     use(best.grid,"selected",best.bytes,best.shared);
@@ -1451,43 +1409,20 @@ size_t gpu_try_spectrum(dw_gpu_plans **slot,int64_t m,int64_t n,int64_t p,
     if(!tune) return spectrum_trial(slot,input,base,key,cap,true,log);
     // Measure each PSF rather than trusting shape-only disk records. FFT
     // depth changes low bits substantially. BQ1 must keep its axial period.
-    std::vector<grid> candidates;
-    auto add=[&](grid d){
-        if(!d.fits_int() || d.volume()>base.volume()*120/100) return;
-        for(auto other:candidates) if(d==other) return;
-        candidates.push_back(d);
-    };
-    add(base);
-    for(int prime:{11,7,5,3}){
-        int x=smooth_length(base.x,prime,4),y=smooth_length(base.y,prime,4);
-        add({x,y,base.z});
-        if(bq==2){
-            int z=smooth_length(base.z,7,1);
-            add({x,y,smooth_length(base.z,13,1)});
-            add({x,y,z});
-            add({base.x,base.y,z});
-        }
-    }
-    grid best{};
-    size_t smallest=SIZE_MAX;
-    double fastest=0;
+    const FftPlanner planner(base,bq,SHARED_WORK);
     std::vector<FftCandidate> fits;
-    for(grid d:candidates){
-        size_t bytes=spectrum_trial(slot,input,d,key,cap,false,log);
+    for(grid d:planner.spectrum_grids()){
+        const auto bytes=spectrum_trial(slot,input,d,key,cap,false,log);
         if(bytes==SIZE_MAX) continue;
-        double ms=pair_ms(d,true);
+        const auto ms=pair_ms(d,true);
         if(ms<=0) continue;
-        if(!fastest || ms<fastest) fastest=ms;
         fits.push_back({d,true,bytes,ms});
         fprintf(log,"CUDA spectrum timing: %dx%dx%d %.4f ms/pair\n",d.x,d.y,d.z,ms);
     }
-    // Within timing noise prefer more headroom. Do not retain the old
-    // candidate while measuring the next: both cannot fit simultaneously.
-    for(auto r:fits) if(r.ms<=fastest*1.02 && r.bytes<smallest){
-        smallest=r.bytes; best=r.grid; *timing=r.ms;
-    }
-    if(smallest==SIZE_MAX) return SIZE_MAX;
-    return spectrum_trial(slot,input,best,key,cap,true,log);
+    auto best=FftPlanner::spectrum_choice(fits);
+    if(!best.timed()) return SIZE_MAX;
+    *timing=best.ms;
+    return spectrum_trial(slot,input,best.grid,key,cap,true,log);
 }
 
 // The padded exterior has no observations. Write zero there on every pass
