@@ -31,6 +31,15 @@ done
 wide=(--method shbcuda --cuda-latest --iter 3 --float --threads 2 --verbose 0 --bq 2 wide.tif psf.tif)
 DW_CUDA_PSF_SPECTRUM=packed "$gpu" --out spectrum.tif "${wide[@]}"
 grep -q '^CUDA PSF spectrum: packed ' spectrum.tif.log.txt
+# The encoded size includes its index and guard. The base already contains
+# scratch and the working spectrum, so neither may be added a second time.
+awk '/^CUDA spectrum selection: .* fit$/ {psf=$6; weights=$8; total=$10; cap=$12}
+     /^CUDA PSF accounting:/ {
+         if (!psf || $7 != psf || $5 <= $7 || $5-$7 != $9 ||
+             $11 + psf + weights != total || total+0 > cap+0) exit 1
+         seen++
+     }
+     END {if (!seen) exit 1}' spectrum.tif.log.txt
 cmp wide-shared-packed.tif spectrum.tif
 DW_CUDA_PSF_SPECTRUM=packed "$gpu" --cuda-fft-auto --out spectrum-auto.tif "${wide[@]}"
 grep -q '^CUDA spectrum timing:' spectrum-auto.tif.log.txt

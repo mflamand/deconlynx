@@ -3,6 +3,7 @@
 #include "gpu_buffer.hpp"
 #include "gpu_volume.hpp"
 #include "fft_layout.hpp"
+#include "gpu_memory_plan.hpp"
 #include "volume.hpp"
 #include "gpu_assembly.hpp"
 #include <cerrno>
@@ -69,6 +70,7 @@ using deconlynx::VolumeView;
 using grid=VolumeShape; // The planner's grid is a logical real-space shape.
 
 using deconlynx::FftLayout;
+using deconlynx::GpuMemoryPlan;
 static_assert(sizeof(cufftComplex)==2*sizeof(float));
 
 // Roles swap each iteration, but the two allocations never change owners.
@@ -227,26 +229,31 @@ static const char *work_name(bool shared){ return shared?"shared":"separate"; }
 
 // Plan without allocating scratch. Both directions borrow the same buffer,
 // so only the larger requirement contributes to the live memory footprint.
-static size_t compact_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
-                               int weighted,size_t budget,bool packed=false)
+static size_t estimate_scratch(VolumeShape d)
 {
-    const auto padded=VolumeShape::from(a,b,c),input=VolumeShape::from(m,n,p);
-    const FftLayout fft{input,padded};
-    size_t bytes=fft.buffer_bytes(weighted && !packed,true);
-    if(bytes==SIZE_MAX) return SIZE_MAX;
-    if(packed) bytes+=weight_cap(padded.volume());
-    if(bytes>budget) return bytes;
     size_t peak=0;
     const cufftType types[]={CUFFT_R2C,CUFFT_C2R};
     for(auto type:types){
         CufftPlan plan;
         size_t scratch=0;
-        if(plan.make3d(c,b,a,type,&scratch)!=CUFFT_SUCCESS ||
-           scratch>SIZE_MAX-bytes) return SIZE_MAX;
+        if(plan.make3d(d.z,d.y,d.x,type,&scratch)!=CUFFT_SUCCESS) return SIZE_MAX;
         FFT(plan.reset());
         if(scratch>peak) peak=scratch;
     }
-    return bytes+peak;
+    return peak;
+}
+
+static size_t compact_required(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
+                               int weighted,size_t budget,bool packed=false)
+{
+    const FftLayout fft{VolumeShape::from(m,n,p),VolumeShape::from(a,b,c)};
+    if(!fft.valid()) return SIZE_MAX;
+    GpuMemoryPlan plan{fft,true};
+    const size_t weights=packed?weight_cap(fft.real.volume()):(weighted?fft.real_bytes():0);
+    const auto bytes=plan.dense(weights);
+    if(bytes==SIZE_MAX || bytes>budget) return bytes;
+    plan.scratch=estimate_scratch(fft.real);
+    return plan.dense(weights);
 }
 
 // One workspace per serial execution stream. Never retain an old grid
@@ -327,7 +334,7 @@ public:
         g.total=int(fft.real.volume()); g.freq=int(fft.spectrum().volume());
         g.forward=forward(); g.inverse=inverse();
         g.packed=packed; g.row_extra=fft.row_extra(shared);
-        g.required=fft.buffer_bytes(false,shared)+scratch_bytes();
+        g.required=GpuMemoryPlan{fft,shared,scratch_bytes()}.dense();
         return *tile_;
     }
     static float *work_pointer(bool shared,cufftComplex *spectrum,float *separate)
@@ -1092,7 +1099,7 @@ dw_gpu *gpu_start(int64_t m,int64_t n,int64_t p,int64_t a,int64_t b,int64_t c,
     g->psf=plans->psf.data();
     if(log && g->compressed.words)
         fprintf(log,"CUDA PSF spectrum: packed %zu bytes (dense %zu bytes)\n",
-                ws.tile()->compressed.bytes(),sizeof(cufftComplex)*size_t(g->freq));
+                ws.tile()->compressed.bytes(),fft.spectrum_bytes());
     if(profile) CUDA(cudaStreamSynchronize(0));
     gpu_profile_mark(profile,"psf");
     if(weighted && !weights) prepare_weights(*ws.tile());
@@ -1329,12 +1336,13 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
     if(!fft.valid() || d.x<key.m || d.y<key.n || d.z<key.p)
         return SIZE_MAX;
     size_t total=d.volume(), freq=fft.spectrum().volume();
-    size_t dense=fft.spectrum_bytes();
-    size_t base=fft.buffer_bytes(false,true)-dense;
-    size_t tables=psf_cache::table_bytes(unsigned(freq))+8*((total+127)/128)+8;
+    GpuMemoryPlan memory{fft,true};
+    // Both streams need metadata and a guard even for a constant volume.
+    const size_t min_psf=psf_cache::table_bytes(unsigned(freq))+sizeof(unsigned);
+    const size_t min_weights=(2*((total+group_size-1)/group_size)+2)*sizeof(unsigned);
     size_t live=dw_cuda_budget(gpu_free_bytes());
     if(live<cap) cap=live;
-    if(base+tables>cap) return SIZE_MAX;
+    if(!memory.pack_limit(cap,min_psf,min_weights)) return SIZE_MAX;
     int device;
     CUDA(cudaGetDevice(&device));
     auto plans=*slot=new dw_gpu_plans(device,d);
@@ -1345,11 +1353,12 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
         return SIZE_MAX;
     };
     // Reject over-budget grids before the workspace allocates scratch.
-    size_t need=compact_required(input.x,input.y,input.z,d.x,d.y,d.z,0,SIZE_MAX);
-    if(need==SIZE_MAX || need-dense+tables>cap) return reject();
+    memory.scratch=estimate_scratch(d);
+    if(!memory.pack_limit(cap,min_psf,min_weights)) return reject();
     if(!ws.prepare(keep?log:nullptr)) return reject();
-    base+=ws.scratch_bytes();
-    if(base+tables>cap) return reject();
+    memory.scratch=ws.scratch_bytes();
+    const size_t limit=memory.pack_limit(cap,min_psf,min_weights);
+    if(!limit) return reject();
     auto &tile=ws.begin_tile(input,true,true);
     auto g=&tile.view;
     if(bind_volume(tile.estimate_b,g->prev,d)!=cudaSuccess ||
@@ -1360,8 +1369,7 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
     g->work=work;
     // Limit the actual encoded bytes, not a presumed compression ratio.
     // Never keep an expanded spectrum in preference to the dense path.
-    size_t room=cap-base;
-    cudaError_t status=tile.compressed.pack(g->spectrum,unsigned(freq),room<dense?room:dense-1);
+    cudaError_t status=tile.compressed.pack(g->spectrum,unsigned(freq),limit);
     if(status!=cudaSuccess){
         fprintf(log,"CUDA spectrum rejected: %dx%dx%d (%s)\n",
                 d.x,d.y,d.z,cudaGetErrorString(status));
@@ -1369,13 +1377,18 @@ static size_t spectrum_trial(dw_gpu_plans **slot,grid input,grid d,dw_psf_key ke
     }
     g->compressed=tile.compressed.view();
     const size_t spectrum_bytes=tile.compressed.bytes();
-    g->required=base+spectrum_bytes;
+    g->required=memory.compressed(spectrum_bytes);
+    if(g->required==SIZE_MAX || g->required>cap) return reject();
     bool fit=prepare_weights(tile,cap-g->required);
+    const size_t amount=memory.compressed(spectrum_bytes,g->weight_bytes);
+    fit=fit && amount!=SIZE_MAX && amount<=cap;
     fprintf(log,"CUDA spectrum %s: %dx%dx%d PSF %zu weights %zu total %zu budget %zu %s\n",
             keep?"selection":"trial",d.x,d.y,d.z,spectrum_bytes,g->weight_bytes,
-            g->required+g->weight_bytes,cap,fit?"fit":"rejected");
+            amount,cap,fit?"fit":"rejected");
     if(!fit) return reject();
-    size_t amount=g->required+g->weight_bytes;
+    if(keep) fprintf(log,"CUDA PSF accounting: dense %zu packed %zu saved %zu base %zu scratch %zu\n",
+                     memory.dense_psf(),spectrum_bytes,memory.dense_psf()-spectrum_bytes,
+                     memory.without_psf(),memory.scratch);
     if(!keep){
         gpu_release_plans(slot);
         return amount;

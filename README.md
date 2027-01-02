@@ -196,6 +196,26 @@ weights or a compressed PSF where applicable. Invalid grids return `SIZE_MAX`.
 Check the layout rules without a GPU:
 `c++ -std=c++17 -fsyntax-only util/check_fft_layout.cpp`.
 
+### GPU memory plan: PSF storage
+
+[`GpuMemoryPlan`](src/gpu_memory_plan.hpp) uses the FFT layout to count
+one tile's resident buffers. The working spectrum always stays dense.
+Only the cached PSF changes representation. The plan counts shared cuFFT
+scratch once and accepts the weight size from the existing weight policy.
+
+- Dense: base + one dense PSF spectrum + weights.
+- Compressed: base + measured PSF index and payload (including the guard
+  word) + weights. The encoder must leave room for minimum weight metadata
+  and save at least one byte. The final fit uses actual weight bytes.
+
+The `CUDA PSF accounting` log reports the dense and packed PSF sizes,
+savings, and base **including** scratch. Add packed PSF and weight bytes
+to that base to reproduce the selection total. Tile assembly and the VRAM
+reserve remain outside this per-tile calculation.
+
+Check the budget boundaries without CUDA:
+`c++ -std=c++17 -fsyntax-only util/check_gpu_memory_plan.cpp`.
+
 ## Native Windows build with LLVM 23
 
 The tested Windows x64 build uses LLVM 23.1.7. The
