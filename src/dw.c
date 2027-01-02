@@ -102,13 +102,13 @@ FILE * logfile = NULL;
 
 /* Determine the scaling so that the whole range of uint16_t values
  * are used. n is the number of pixels. */
-static float scaling_for_u16(const float * V, size_t n)
+float scaling_for_u16(const float * V, size_t n)
 {
     return ( pow(2, 16) - 1.0 ) / fim_max(V, n);
 }
 
 
-static int raw_to_npio(const char * outfile,
+int raw_to_npio(const char * outfile,
                        const char * infile, // Always f32 raw
                        u32 M, u32 N, u32 P,
                        int outformat, float scaling)
@@ -2347,55 +2347,7 @@ deconvolve_tiles(const int64_t M, const int64_t N, const int64_t P,
     profile_host(s,&stamp,NULL);
     free(T);
 
-    if(s->verbosity > 2)
-    {
-        printf("converting %s to %s\n", raw_target, s->outFile);
-    }
-
-    if(s->outFormat == 32)
-    {
-        s->scaling = 1;
-    } else {
-        if(s->scaling <= 0)
-        {
-            float rawmax = raw_file_single_max(ftif, raw_target, (size_t) M * (size_t) N * (size_t) P );
-            if(rawmax > 0)
-            {
-                s->scaling = 65535/rawmax;
-            }
-        }
-    }
-    fprintf(s->log, "scaling: %f\n", s->scaling);
-
-    // TODO: fim_from_raw( ... )
-    if(npyfilename(s->outFile))
-    {
-        if(raw_to_npio(s->outFile, raw_target, M, N, P,
-                       s->outFormat,
-                       s->scaling))
-        {
-            fprintf(stderr, "Error converting %s to %s\n", s->outFile, raw_target);
-            exit(EXIT_FAILURE);
-        }
-
-    } else {
-        if(s->outFormat == 32)
-        {
-            fim_tiff_imwrite_f32_from_raw(ftif, s->outFile,
-                                          M, N, P,
-                                          raw_target, s->imFile);
-        } else {
-            fim_tiff_imwrite_u16_from_raw(ftif, s->outFile,
-                                          M, N, P,
-                                          raw_target, s->imFile,
-                                          s->scaling);
-        }
-    }
-
-    if(s->verbosity > 1)
-    {
-        printf("conversion done\n");
-    }
+    dw_write_raw(s,ftif,raw_target,M,N,P);
     profile_host(s,&stamp,"output");
 
     if(s->verbosity < 5)
@@ -3042,71 +2994,10 @@ int dw_run(dw_opts * s)
 
         psf = NULL;
     }
-
-    if(tiling == 0)
-    {
+    int status=EXIT_SUCCESS;
+    if(!tiling) {
         fim_free(im);
-
-
-        if(out == NULL)
-        {
-            if(s->verbosity > 0)
-            {
-                printf("Nothing to write to disk :(\n");
-            }
-        }
-
-        if(out != NULL && s->outFile != NULL)
-        {
-            profile_host(s,&profile_stamp,NULL);
-            double nZeros = get_nbg(out, M*N*P, s->bg);
-            fprintf(s->log, "%f%% pixels at bg level in the output image.\n", 100*nZeros/(M*N*P));
-            if(s->verbosity > 1)
-            {
-                printf("%f%% pixels at bg level in the output image.\n", 100*nZeros/(M*N*P));
-                printf("Writing to %s\n", s->outFile); fflush(stdout);
-                printf("Outformat: %d\n", s->outFormat);
-            }
-
-
-            if(s->outFormat == 32)
-            {
-                if(s->iterdump)
-                {
-                    char * outFile = gen_iterdump_name(s, s->nIter);
-                    fim_imwrite_f32(outFile, out, T, M, N, P);
-                    free(outFile);
-                } else {
-                    fim_imwrite_f32(s->outFile, out, T, M, N, P);
-                }
-            } else {
-                if(s->iterdump)
-                {
-                    char * outFile = gen_iterdump_name(s, s->nIter);
-                    float scaling = scaling_for_u16(out, M*N*P);
-                    fim_imwrite_u16(outFile, out, T, M, N, P, scaling);
-                    free(outFile);
-                } else {
-                    if(s->scaling <= 0)
-                    {
-                        s->scaling = scaling_for_u16(out, M*N*P);
-                    }
-                    fprintf(s->log, "scaling: %f\n", s->scaling);
-                    fim_imwrite_u16(s->outFile, out, T, M, N, P, s->scaling);
-                }
-            }
-            profile_host(s,&profile_stamp,"output");
-        }
-
-        if(s->write_result_to_buffer == 1 && out != NULL)
-        {
-            s->result = malloc(M*N*P*sizeof(float));
-            memcpy(s->result, out, M*N*P*sizeof(float));
-            s->result_size.M = M;
-            s->result_size.N = N;
-            s->result_size.P = P;
-        }
-
+        status=dw_write_volume(s,out,T,M,N,P);
     }
 
     dw_source_close(source);
@@ -3140,7 +3031,7 @@ int dw_run(dw_opts * s)
         printf("Done!\n");
     }
     fim_tiff_destroy(ftif);
-    return EXIT_SUCCESS;
+    return status;
 }
 
 int dw_deconvolve_cli(int argc, char ** argv)

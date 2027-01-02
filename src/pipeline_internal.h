@@ -4,6 +4,12 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+float scaling_for_u16(const float *,size_t);
+double get_nbg(float *,size_t,float);
+int npyfilename(const char *);
+int raw_to_npio(const char *,const char *,uint32_t,uint32_t,uint32_t,int,float);
+int dw_write_volume(dw_opts *,float *,ttags *,int64_t,int64_t,int64_t);
+void dw_write_raw(dw_opts *,ftif_t *,const char *,int64_t,int64_t,int64_t);
 void profile_host(dw_opts *,struct timespec *,const char *);
 typedef struct ImageSource ImageSource;
 ImageSource *dw_source_open(dw_opts *,int64_t *,int64_t *,int64_t *);

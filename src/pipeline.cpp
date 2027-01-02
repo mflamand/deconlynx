@@ -320,3 +320,110 @@ void dw_schedule_tiles(dw_opts *s,tiling *layout,ftif_t *tif,const char *src,
     TileScheduler(s,layout,tif,src,assembler).run(psf,x,y,z);
     assembler.finish();
 }
+
+// Borrow pixels and metadata only for the write. Buffer clients own a copy;
+// tiled jobs stream from raw storage without a second full-size volume.
+struct OutputWriter {
+    dw_opts *s;
+    int64_t M,N,P;
+
+    int volume(float *out,ttags *tags) const {
+        if(!out) return EXIT_FAILURE;
+        const size_t count=size_t(M)*N*P;
+        if(s->outFile) {
+            struct timespec stamp;
+            profile_host(s,&stamp,nullptr);
+            double percent=100*get_nbg(out,count,s->bg)/count;
+            fprintf(s->log,"%f%% pixels at bg level in the output image.\n",percent);
+            if(s->verbosity>1)
+                printf("%f%% pixels at bg level in the output image.\nWriting to %s\nOutformat: %d\n",
+                       percent,s->outFile,s->outFormat);
+            std::unique_ptr<char,decltype(&free)> dump(
+                s->iterdump ? gen_iterdump_name(s,s->nIter) : nullptr,free);
+            const char *name=dump ? dump.get() : s->outFile;
+            if(s->outFormat==32) {
+                fim_imwrite_f32(name,out,tags,M,N,P);
+            } else {
+                // Dumps scale independently. Do not change the job's scale.
+                float scale=s->iterdump || s->scaling<=0 ?
+                    scaling_for_u16(out,count) : s->scaling;
+                if(!s->iterdump) {
+                    s->scaling=scale;
+                    fprintf(s->log,"scaling: %f\n",scale);
+                }
+                fim_imwrite_u16(name,out,tags,M,N,P,scale);
+            }
+            profile_host(s,&stamp,"output");
+        }
+        if(s->write_result_to_buffer) {
+            s->result=static_cast<float *>(malloc(count*sizeof(float)));
+            if(!s->result) return EXIT_FAILURE;
+            memcpy(s->result,out,count*sizeof(float));
+            s->result_size.M=M;
+            s->result_size.N=N;
+            s->result_size.P=P;
+        }
+        return EXIT_SUCCESS;
+    }
+
+    void raw(ftif_t *ftif,const char *raw_target) const {
+        if(s->verbosity > 2)
+        {
+            printf("converting %s to %s\n", raw_target, s->outFile);
+        }
+
+        if(s->outFormat == 32)
+        {
+            s->scaling = 1;
+        } else {
+            if(s->scaling <= 0)
+            {
+                float rawmax = raw_file_single_max(ftif, raw_target, (size_t) M * (size_t) N * (size_t) P );
+                if(rawmax > 0)
+                {
+                    s->scaling = 65535/rawmax;
+                }
+            }
+        }
+        fprintf(s->log, "scaling: %f\n", s->scaling);
+
+        if(npyfilename(s->outFile))
+        {
+            if(raw_to_npio(s->outFile, raw_target, M, N, P,
+                           s->outFormat,
+                           s->scaling))
+            {
+                fprintf(stderr, "Error converting %s to %s\n", s->outFile, raw_target);
+                exit(EXIT_FAILURE);
+            }
+
+        } else {
+            if(s->outFormat == 32)
+            {
+                fim_tiff_imwrite_f32_from_raw(ftif, s->outFile,
+                                              M, N, P,
+                                              raw_target, s->imFile);
+            } else {
+                fim_tiff_imwrite_u16_from_raw(ftif, s->outFile,
+                                              M, N, P,
+                                              raw_target, s->imFile,
+                                              s->scaling);
+            }
+        }
+
+        if(s->verbosity > 1)
+        {
+            printf("conversion done\n");
+        }
+    }
+};
+
+int dw_write_volume(dw_opts *s,float *out,ttags *tags,int64_t m,int64_t n,int64_t z)
+{
+    return OutputWriter{s,m,n,z}.volume(out,tags);
+}
+
+void dw_write_raw(dw_opts *s,ftif_t *tif,const char *path,int64_t m,int64_t n,int64_t z)
+{
+    OutputWriter{s,m,n,z}.raw(tif,path);
+}
